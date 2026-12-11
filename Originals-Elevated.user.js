@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.8.0
+// @version      0.9.0
 // @description  Dice control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -70,7 +70,7 @@
     currency: 'idr',      // wallet the bets are placed in
     idrRate: 0,           // IDR per 1 coin for crypto wallets; 0 = automatic
     simBalance: 10000000, // simulation credit (IDR)
-    strategy: 'custom',   // 'custom' or 'acund148'
+    strategy: 'custom',   // 'custom', 'acund148' or 'wager'
     baseBet: 0,           // IDR
     condition: 'above',
     target: 50.5,
@@ -84,6 +84,10 @@
     maxBet: 0,            // IDR, 0 = off
     maxBets: 0,           // 0 = no limit
     speed: 'normal',      // 'normal' (wait for Stake) or 'max' (5 at once, fixed bet only)
+    autoSeed: 0,          // change seed every N rolls (0 = off)
+    wagerBet: 2000,       // Acund Wager mode: bet at 99% (IDR)
+    wagerLimit: 10000,    // switch to recovery when wager loss goes above this (IDR)
+    recoveryBase: 400,    // Acund 1.48x base bet during recovery (IDR)
   };
 
   const savedCfg = GM_getValue('cfg', {});
@@ -110,6 +114,8 @@
     running: false, active: 0, inflight: 0, doneResolve: null,
     bets: 0, profit: 0, errors: 0, streak: 0,
     customBet: 0, acund: { step: 0, base: 0 },
+    wager: { recovering: false, loss: 0, acund: { step: 0, base: 0 } }, // Acund Wager mode
+    rollsSinceSeed: 0, seedAuto: false,
     simBalance: 0, startedAt: 0, rttSum: 0, rttCount: 0,
     rate: 0, rateSource: '',         // IDR per coin (crypto wallets)
     balance: null, balanceErr: false, // real wallet balance, in the wallet's currency
@@ -119,6 +125,8 @@
 
   const isSim = () => cfg.mode === 'simulation';
   const isAcund = () => cfg.strategy === 'acund148';
+  const isWager = () => cfg.strategy === 'wager';
+  const WAGER_CHANCE = 99; // x1.00: a win returns the bet, a loss costs it
   const isIdr = () => cfg.currency === 'idr';
   const walletName = () => cfg.currency.toUpperCase();
 
@@ -238,12 +246,14 @@
     renderSeedButton();
     try {
       await gql({ query: SEED_MUTATION, variables: { seed: randomSeed() } });
-      log('Seed changed', 'info');
+      log(state.seedAuto ? 'Seed changed (auto)' : 'Seed changed', 'info');
+      state.rollsSinceSeed = 0;
     } catch (e) {
       log('Seed change failed: ' + e.message, 'err');
     }
     state.seedBusy = false;
     state.seedPending = false;
+    state.seedAuto = false;
     renderSeedButton();
   }
 
@@ -284,40 +294,75 @@
     return { amount: round2(amount), chance, target, mult: multiplierFor(chance) };
   }
 
-  function planNext() {
-    if (isAcund()) {
-      const s = ACUND_STEPS[state.acund.step];
-      return Object.assign(makeBet(state.acund.base * s.factor, s.chance), { step: state.acund.step + 1 });
+  function acundBet(a) {
+    const st = ACUND_STEPS[a.step];
+    return Object.assign(makeBet(a.base * st.factor, st.chance), { step: a.step + 1, base: a.base });
+  }
+
+  // Acund 1.48x rules. Win → next step; win on the last step → back to `resetBase`.
+  // Lose on any step → base doubles, start again at step 1.
+  function acundAdvance(a, won, resetBase) {
+    if (won) {
+      a.step++;
+      if (a.step >= ACUND_STEPS.length) { a.step = 0; a.base = resetBase; }
+    } else {
+      a.base = round2(a.base * 2);
+      a.step = 0;
     }
+  }
+
+  function planNext() {
+    if (isWager()) {
+      const w = state.wager;
+      if (w.recovering) return Object.assign(acundBet(w.acund), { phase: 'recovery' });
+      return Object.assign(makeBet(cfg.wagerBet, WAGER_CHANCE), { phase: 'wager' });
+    }
+    if (isAcund()) return acundBet(state.acund);
     return makeBet(state.customBet, cfg.chance, cfg.target);
   }
 
-  function afterResult(won) {
-    if (isAcund()) {
-      const a = state.acund;
-      if (won) {
-        a.step++;
-        if (a.step >= ACUND_STEPS.length) { a.step = 0; a.base = cfg.baseBet; } // full cycle won
-      } else {
-        a.base = round2(a.base * 2); // lose on any step → double base, start over
-        a.step = 0;
+  function afterResult(r, bet) {
+    if (isWager()) {
+      const w = state.wager;
+      const net = round2(r.payout - r.amount);
+      if (bet.phase === 'wager') {
+        w.loss = round2(Math.max(0, w.loss - net));
+        if (!w.recovering && w.loss > cfg.wagerLimit) {
+          w.recovering = true;
+          w.acund = { step: 0, base: cfg.recoveryBase };
+          log(`Entering recovery mode (lost ${idr(w.loss)})`, 'warn');
+        }
+      } else if (bet.phase === 'recovery') {
+        w.loss = round2(w.loss - net);
+        acundAdvance(w.acund, r.won, cfg.recoveryBase);
+        if (w.recovering && w.loss <= 0) {
+          w.recovering = false;
+          w.loss = 0;
+          log('Recovered, back to wager mode', 'info');
+          ensureWorkers(); // back to Max speed
+        }
       }
       return;
     }
+    if (isAcund()) { acundAdvance(state.acund, r.won, cfg.baseBet); return; }
     if (workerCount() > 1) return; // fixed bet at Max speed
-    const mode = won ? cfg.onWin : cfg.onLoss;
-    const pct = won ? cfg.onWinPct : cfg.onLossPct;
+    const mode = r.won ? cfg.onWin : cfg.onLoss;
+    const pct = r.won ? cfg.onWinPct : cfg.onLossPct;
     state.customBet = mode === 'increase' ? round2(state.customBet * (1 + pct / 100)) : cfg.baseBet;
   }
 
   function restartProgression() {
     state.customBet = cfg.baseBet;
     state.acund = { step: 0, base: cfg.baseBet };
+    state.wager = { recovering: false, loss: 0, acund: { step: 0, base: cfg.recoveryBase } };
   }
 
   // Max speed needs a fixed bet; everything else waits for each result.
-  const canMax = () => !isAcund() && cfg.onWin === 'reset' && cfg.onLoss === 'reset';
-  const workerCount = () => (cfg.speed === 'max' && canMax() ? MAX_PARALLEL : 1);
+  const canMax = () => !isAcund() && !isWager() && cfg.onWin === 'reset' && cfg.onLoss === 'reset';
+  function workerCount() {
+    if (isWager()) return state.wager.recovering ? 1 : MAX_PARALLEL; // wager: always Max, recovery: Normal
+    return cfg.speed === 'max' && canMax() ? MAX_PARALLEL : 1;
+  }
 
   /* ------------------------------------------------------------------ *
    * 6. MAIN LOOP
@@ -325,6 +370,16 @@
 
   function validate() {
     if (cfg.baseBet < 0) return 'Base bet cannot be negative';
+    if (isWager()) {
+      if (cfg.wagerBet < 0 || cfg.recoveryBase < 0) return 'Bets cannot be negative';
+      if (!(cfg.wagerLimit > 0)) return 'Set "Recovery after loss above"';
+      if (isSim()) {
+        if (!state.running && cfg.wagerBet > cfg.simBalance) return 'Wager bet is bigger than simulation balance';
+      } else if ((cfg.wagerBet > 0 || cfg.recoveryBase > 0) && !(cfg.stopLoss > 0)) {
+        return 'Set a stop-loss before betting real money';
+      }
+      return '';
+    }
     if (!isAcund() && !(cfg.chance >= 0.0001 && cfg.chance <= 100))
       return 'Win chance must be 0.0001–100% (check target)';
     if (isSim()) {
@@ -430,7 +485,11 @@
         else if (state.balance != null) state.balance = round8(state.balance + r.wallet * (r.mult - 1));
 
         record(r); // always recorded, even if STOP was pressed meanwhile — the bet happened
-        afterResult(r.won);
+        afterResult(r, bet);
+        state.rollsSinceSeed++;
+        if (cfg.autoSeed > 0 && state.rollsSinceSeed >= cfg.autoSeed && !state.seedPending && !state.seedBusy) {
+          state.seedPending = true; state.seedAuto = true;
+        }
         render();
 
         if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) { stop('profit target reached'); break; }
@@ -456,15 +515,17 @@
     if (!isSim()) await refreshBalance();
     if (!isAcund() && (cfg.chance < 0.01 || cfg.chance > 98))
       log('Note: Stake dice may reject chances outside about 0.01–98%', 'warn');
-    if (cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
+    if (!isWager() && cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
 
     Object.assign(state, {
       running: true, inflight: 0, bets: 0, profit: 0, errors: 0, streak: 0,
       simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0,
+      rollsSinceSeed: 0,
     });
     restartProgression();
 
-    const what = isAcund() ? 'Acund 1.48x'
+    const what = isWager() ? `Acund Wager mode (${idr(cfg.wagerBet)} at 99%)`
+      : isAcund() ? 'Acund 1.48x'
       : `${cfg.condition} ${num(cfg.target, 4)} (${num(cfg.chance, 4)}%, ${xMult(multiplierFor(cfg.chance))})`;
     log(`Started (${isSim() ? 'simulation' : 'REAL'}): ${what}`, 'info');
     render();
@@ -492,8 +553,11 @@
     ['currency', 'Wallet', 'select', WALLETS],
     ['idrRate', 'IDR per 1 coin (0 = auto)', 'number', null, { wallet: 'crypto' }],
     ['rateInfo', 'Rate', 'info', null, { wallet: 'crypto' }],
-    ['strategy', 'Strategy', 'select', [['custom', 'Custom'], ['acund148', 'Acund 1.48x']]],
-    ['baseBet', 'Base bet (IDR)', 'number'],
+    ['strategy', 'Strategy', 'select', [['custom', 'Custom'], ['acund148', 'Acund 1.48x'], ['wager', 'Acund Wager mode']]],
+    ['baseBet', 'Base bet (IDR)', 'number', null, { strat: 'custom acund' }],
+    ['wagerBet', 'Wager bet (IDR)', 'number', null, { strat: 'wager' }],
+    ['wagerLimit', 'Recovery after loss above (IDR)', 'number', null, { strat: 'wager' }],
+    ['recoveryBase', 'Recovery base bet (IDR)', 'number', null, { strat: 'wager' }],
     ['baseCoin', '↳ converted', 'info', null, { wallet: 'crypto' }],
     ['condition', 'Roll', 'select', ['above', 'below']],
     ['target', 'Target number', 'number', null, { strat: 'custom' }],
@@ -506,8 +570,9 @@
     ['stopProfit', 'Stop at profit (IDR, 0 = off)', 'number'],
     ['stopLoss', 'Stop-loss (IDR)', 'number'],
     ['maxBet', 'Max single bet (IDR, 0 = off)', 'number'],
-    ['maxBets', 'Max bets (0 = no limit)', 'number'],
-    ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']]],
+    ['maxBets', 'Max roll number (0 = no limit)', 'number'],
+    ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { strat: 'custom' }],
+    ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number'],
   ];
   const INPUTS = FIELDS.filter((f) => f[2] !== 'info');
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance']; // everything else can change live
@@ -645,7 +710,7 @@
     const rate = manual > 0 ? manual : state.rate;
     $('rateInfo').textContent = manual > 0 ? 'using your rate'
       : state.rate > 0 ? `1 ${coin} = ${idr(state.rate)} (${state.rateSource})` : 'loading…';
-    const base = parseFloat($('baseBet').value) || 0;
+    const base = parseFloat($($('strategy').value === 'wager' ? 'wagerBet' : 'baseBet').value) || 0;
     $('baseCoin').textContent = rate > 0 ? `≈ ${num(round8(base / rate), 8)} ${coin}` : '–';
     updateBalanceBox();
   }
@@ -667,11 +732,12 @@
 
   function updateVisibility() {
     const mode = $('mode').value === 'simulation' ? 'sim' : 'real';
-    const strat = $('strategy').value === 'acund148' ? 'acund' : 'custom';
+    const sv = $('strategy').value;
+    const strat = sv === 'acund148' ? 'acund' : sv === 'wager' ? 'wager' : 'custom';
     const wallet = $('currency').value === 'idr' ? 'idr' : 'crypto';
     panel.querySelectorAll('.dab-row').forEach((row) => {
       const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet;
-      row.style.display = (!m || m === mode) && (!s || s === strat) && (!w || w === wallet) ? '' : 'none';
+      row.style.display = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) ? '' : 'none';
     });
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
@@ -698,7 +764,14 @@
     let next = '–';
     if (state.startedAt) {
       const b = planNext();
-      next = `${idr(b.amount)} @${xMult(b.mult)}` + (b.step ? ` (step ${b.step}, base ${idr(state.acund.base)})` : '');
+      next = `${idr(b.amount)} @${xMult(b.mult)}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
+    }
+    let status = '';
+    if (isWager()) {
+      const w = state.wager;
+      status = w.recovering
+        ? `<span class="full" style="color:#feca57">Status: Recovery, ${idr(Math.max(0, w.loss))} left to recover</span>`
+        : `<span class="full" style="color:#54a0ff">Status: Wager (loss ${idr(w.loss)} / ${idr(cfg.wagerLimit)})</span>`;
     }
 
     const sp = $('sessprofit');
@@ -717,6 +790,7 @@
       <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping}</span>
       <span class="full">Wagered: ${idr(sess.wagered)}</span>
       <span class="full">This run: ${signed(idr(state.profit), state.profit)} in ${num(state.bets, 0)} bets</span>
+      ${status}
       <span class="full">Next: ${next}</span>`;
 
     updateBalanceBox();
@@ -838,6 +912,7 @@
   $('chance').addEventListener('input', () => syncFrom('chance'));
   $('condition').addEventListener('change', () => syncFrom('condition'));
   $('baseBet').addEventListener('input', updateConversions);
+  $('wagerBet').addEventListener('input', updateConversions);
   $('idrRate').addEventListener('input', updateConversions);
 
   // Settings apply straight away, also during a run (from the next bet).
@@ -856,7 +931,7 @@
       if (problem) { stop(problem); return; }
       if (cfg.strategy !== prev.strategy || cfg.baseBet !== prev.baseBet) {
         restartProgression();
-        log(`Changed: restart at step 1, base ${idr(cfg.baseBet)}`, 'info');
+        log(isWager() ? 'Changed: starting in wager mode' : `Changed: restart at step 1, base ${idr(cfg.baseBet)}`, 'info');
       }
       if (cfg.speed !== prev.speed || cfg.strategy !== prev.strategy || cfg.onWin !== prev.onWin || cfg.onLoss !== prev.onLoss) {
         if (cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
