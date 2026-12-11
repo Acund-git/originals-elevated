@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.3.0
+// @version      0.4.0
 // @description  Dice control panel for Stake Originals. Your token never leaves Stake.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -22,7 +22,6 @@
 
   // Requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const REST_API = location.origin + '/_api/casino/dice/roll';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -39,22 +38,25 @@
     }`;
 
   const DEFAULTS = {
-    token: '',          // blank = use your logged-in session cookie
+    mode: 'simulation',   // 'simulation' (fake credit) or 'real'
+    token: '',            // blank = use your logged-in session cookie
     currency: 'trx',
-    baseBet: 0,         // 0 = free test bets
-    chance: 49.5,       // win chance in %
-    condition: 'above', // roll over / under
+    simBalance: 10000000, // simulation credit
+    baseBet: 0,
+    condition: 'above',   // roll over / under
+    target: 50.5,
+    chance: 49.5,         // win chance in % (always kept in sync with target)
     onWin: 'reset',
     onWinPct: 0,
     onLoss: 'reset',
     onLossPct: 100,
-    stopProfit: 0,      // 0 = off
-    stopLoss: 0,        // required for real-money bets
-    maxBet: 0,          // 0 = off
-    maxBets: 0,         // 0 = no limit
-    delay: 0,           // ms between bets (0 = as fast as Stake answers)
-    parallel: 1,        // bets in flight at once (1 = wait for each result)
-    endpoint: 'graphql',// 'graphql' or 'rest'
+    stopProfit: 0,        // 0 = off
+    stopLoss: 0,          // required for real-money bets
+    maxBet: 0,            // 0 = off
+    maxBets: 0,           // 0 = no limit
+    maxSpeed: 7,          // bets per second (0 = no limit)
+    parallel: 1,          // bets in flight at once (1 = wait for each result)
+    maxErrors: 3,         // stop after this many errors in a row (0 = never stop)
   };
 
   let cfg = Object.assign({}, DEFAULTS, GM_getValue('cfg', {}));
@@ -62,9 +64,11 @@
 
   const state = {
     running: false, bets: 0, wins: 0, losses: 0, inflight: 0,
-    startedAt: 0, rttSum: 0, rttCount: 0, lastRender: 0,
     profit: 0, wagered: 0, bet: 0, streak: 0, errors: 0,
+    simBalance: 0, startedAt: 0, rttSum: 0, rttCount: 0, nextSlot: 0,
   };
+
+  const isSim = () => cfg.mode === 'simulation';
 
   /* ------------------------------------------------------------------ *
    * 2. HELPERS
@@ -72,14 +76,20 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const round8 = (n) => Math.round(n * 1e8) / 1e8;
-  const round2 = (n) => Math.round(n * 100) / 100;
-  const fmt = (n) => {
-    const s = Number(n).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+  const round4 = (n) => Math.round(n * 1e4) / 1e4;
+  const fmt = (n, d = 8) => {
+    const s = Number(n).toFixed(d).replace(/0+$/, '').replace(/\.$/, '');
     return s === '-0' ? '0' : s;
   };
   const rid = () =>
     Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
       b.toString(16).padStart(2, '0')).join('');
+
+  // above: win if result > target → chance = 100 - target
+  // below: win if result < target → chance = target
+  const chanceFromTarget = (cond, t) => round4(cond === 'above' ? 100 - t : t);
+  const targetFromChance = (cond, c) => round4(cond === 'above' ? 100 - c : c);
+  const multiplierFor = (chance) => Math.floor((99 / chance) * 1e4) / 1e4; // 1% house edge
 
   function getToken() {
     if (cfg.token.trim()) return cfg.token.trim();
@@ -88,7 +98,7 @@
   }
 
   /* ------------------------------------------------------------------ *
-   * 3. API CALL — one dice roll
+   * 3. ROLLS — real (Stake API) and simulated
    * ------------------------------------------------------------------ */
 
   function errorText(json, res) {
@@ -99,38 +109,41 @@
     )) || ('HTTP ' + res.status);
   }
 
-  async function roll(amount) {
+  async function realRoll(amount) {
     const token = getToken();
     if (!token) throw new Error('No token: log in, or paste your API token');
 
-    // "above": win if result > target  → target = 100 - chance
-    // "below": win if result < target  → target = chance
-    const target = cfg.condition === 'above'
-      ? round2(100 - cfg.chance)
-      : round2(cfg.chance);
-
-    const vars = {
-      amount, target,
-      condition: cfg.condition,
-      currency: cfg.currency.trim().toLowerCase(),
-      identifier: rid(),
-    };
-
-    // Two routes to the same dice roll. "rest" is lighter; "graphql" is what the site uses.
-    const useRest = cfg.endpoint === 'rest';
-    const res = await fetch(useRest ? REST_API : API, {
+    const res = await fetch(API, {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json', 'x-access-token': token },
-      body: JSON.stringify(useRest ? vars : { query: DICE_MUTATION, variables: vars }),
+      body: JSON.stringify({
+        query: DICE_MUTATION,
+        variables: {
+          amount,
+          target: cfg.target,
+          condition: cfg.condition,
+          currency: cfg.currency.trim().toLowerCase(),
+          identifier: rid(),
+        },
+      }),
     });
 
     const json = await res.json().catch(() => null);
     if (!res.ok || !json || (json.errors && json.errors.length)) throw new Error(errorText(json, res));
-
-    const d = json.diceRoll || (json.data && json.data.diceRoll);
+    const d = json.data && json.data.diceRoll;
     if (!d || d.payoutMultiplier == null) throw new Error('Unexpected response');
     return d;
+  }
+
+  // Same rules as Stake dice (1% house edge), using a fair random number.
+  // Results have 4 decimals so tiny chances like 0.0001% are simulated correctly.
+  function simRoll(amount) {
+    const r = crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296;
+    const result = Math.floor(r * 1000001) / 10000; // 0.0000 – 100.0000
+    const won = cfg.condition === 'above' ? result > cfg.target : result < cfg.target;
+    const mult = won ? multiplierFor(cfg.chance) : 0;
+    return { amount, payout: round8(amount * mult), payoutMultiplier: mult, state: { result } };
   }
 
   /* ------------------------------------------------------------------ *
@@ -138,14 +151,21 @@
    * ------------------------------------------------------------------ */
 
   function validate() {
-    if (!cfg.currency.trim()) return 'Set a currency';
-    if (!(cfg.chance >= 0.01 && cfg.chance <= 98)) return 'Win chance must be 0.01–98';
+    if (!(cfg.chance >= 0.0001 && cfg.chance <= 100))
+      return 'Win chance must be 0.0001–100% (check target)';
     if (cfg.baseBet < 0) return 'Base bet cannot be negative';
-    if (cfg.baseBet > 0 && !(cfg.stopLoss > 0))
-      return 'Set a stop-loss before betting real money';
     if (!(cfg.parallel >= 1 && cfg.parallel <= 10)) return 'Bets at once must be 1–10';
     if (cfg.parallel > 1 && (cfg.onWin !== 'reset' || cfg.onLoss !== 'reset'))
       return 'Bets at once > 1 only works with a fixed bet (On win/On loss = reset)';
+    if (cfg.maxSpeed < 0) return 'Max speed cannot be negative';
+
+    if (isSim()) {
+      if (cfg.baseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
+    } else {
+      if (!cfg.currency.trim()) return 'Set a currency';
+      if (cfg.baseBet > 0 && !(cfg.stopLoss > 0))
+        return 'Set a stop-loss before betting real money';
+    }
     return '';
   }
 
@@ -174,16 +194,32 @@
     if (won) { state.wins++; state.streak = state.streak > 0 ? state.streak + 1 : 1; }
     else     { state.losses++; state.streak = state.streak < 0 ? state.streak - 1 : -1; }
 
-    const result = r.state && r.state.result != null ? r.state.result.toFixed(2) : '?';
+    const result = r.state && r.state.result != null ? fmt(r.state.result, 4) : '?';
     log(`#${state.bets} ${won ? 'WIN ' : 'LOSS'} roll ${result} | bet ${fmt(r.amount)} | ${net >= 0 ? '+' : ''}${fmt(net)}`,
         won ? 'win' : 'loss');
     return won;
+  }
+
+  // Keeps the overall pace at "Max speed" bets per second, shared by all workers.
+  async function pace() {
+    if (cfg.maxSpeed > 0) {
+      const gap = 1000 / cfg.maxSpeed;
+      const now = performance.now();
+      const at = Math.max(now, state.nextSlot);
+      state.nextSlot = at + gap;
+      if (at > now) await sleep(at - now);
+    } else if (isSim()) {
+      await sleep(0); // let the page breathe when simulating with no limit
+    }
   }
 
   // One worker = one bet at a time. "Bets at once" runs several workers together.
   async function worker() {
     while (state.running) {
       if (cfg.maxBets > 0 && state.bets + state.inflight >= cfg.maxBets) break;
+
+      await pace();
+      if (!state.running) break;
 
       const amount = state.bet;
 
@@ -193,39 +229,48 @@
       if (cfg.maxBet > 0 && amount > cfg.maxBet) {
         stop('next bet ' + fmt(amount) + ' is above max bet'); break;
       }
-      if (cfg.baseBet > 0 && state.profit - (state.inflight + 1) * amount < -cfg.stopLoss) {
+      if (cfg.stopLoss > 0 && state.profit - (state.inflight + 1) * amount < -cfg.stopLoss) {
         if (state.inflight === 0) { stop('next bet could pass stop-loss'); break; }
-        await sleep(20); // wait for pending results, then check again
+        await sleep(20);
         continue;
       }
 
-      state.inflight++;
       let r;
-      try {
-        const t0 = performance.now();
-        r = await roll(amount);
-        state.rttSum += performance.now() - t0;
-        state.rttCount++;
-        state.errors = 0;
-      } catch (e) {
-        state.inflight--;
-        state.errors++;
-        log('Error: ' + e.message, 'err');
-        if (state.errors >= 3) { stop('3 errors in a row'); break; }
-        await sleep(2000);
-        continue;
+      if (isSim()) {
+        if (amount > state.simBalance) { stop('not enough simulation balance'); break; }
+        state.simBalance = round8(state.simBalance - amount);
+        r = simRoll(amount);
+        state.simBalance = round8(state.simBalance + r.payout);
+      } else {
+        state.inflight++;
+        try {
+          const t0 = performance.now();
+          r = await realRoll(amount);
+          state.rttSum += performance.now() - t0;
+          state.rttCount++;
+          state.errors = 0;
+        } catch (e) {
+          state.errors++;
+          log('Error: ' + e.message, 'err');
+          if (cfg.maxErrors > 0 && state.errors >= cfg.maxErrors) {
+            state.inflight--;
+            stop(`${cfg.maxErrors} error${cfg.maxErrors > 1 ? 's' : ''} in a row`);
+            break;
+          }
+          await sleep(2000);
+          state.inflight--;
+          continue;
+        } finally {
+          if (r) state.inflight--;
+        }
       }
-      state.inflight--;
 
       // Always record the result, even if STOP was pressed meanwhile — the bet happened.
       const won = record(r);
       if (cfg.parallel === 1) state.bet = nextBet(won);
-      renderSoon();
+      render();
 
       if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) { stop('profit target reached'); break; }
-
-      // No timer at all when delay is 0 (timers get slowed down in background tabs)
-      if (cfg.delay > 0) await sleep(cfg.delay);
     }
   }
 
@@ -233,16 +278,22 @@
     if (state.inflight > 0) return log('Wait for pending bets to finish', 'warn');
     readForm();
     cfg.parallel = Math.floor(cfg.parallel) || 1;
+    cfg.maxErrors = Math.max(0, Math.floor(cfg.maxErrors));
     saveCfg();
     const problem = validate();
     if (problem) return log(problem, 'err');
 
+    if (!isSim() && (cfg.chance < 0.01 || cfg.chance > 98))
+      log('Note: Stake dice may reject chances outside about 0.01–98%', 'warn');
+
     Object.assign(state, {
       running: true, bets: 0, wins: 0, losses: 0, inflight: 0,
-      startedAt: performance.now(), rttSum: 0, rttCount: 0,
       profit: 0, wagered: 0, streak: 0, errors: 0, bet: cfg.baseBet,
+      simBalance: cfg.simBalance, startedAt: performance.now(),
+      rttSum: 0, rttCount: 0, nextSlot: 0,
     });
-    log(`Started (${cfg.parallel} bet${cfg.parallel > 1 ? 's' : ''} at once)`, 'info');
+    log(`Started — ${isSim() ? 'SIMULATION' : 'REAL'}, ${cfg.condition} ${fmt(cfg.target, 4)} ` +
+        `(${fmt(cfg.chance, 4)}%, x${fmt(multiplierFor(cfg.chance), 4)})`, 'info');
     render();
 
     const workers = [];
@@ -250,7 +301,9 @@
     await Promise.all(workers);
 
     stop('max number of bets reached'); // only logs if nothing else stopped it
+    if (isSim()) { cfg.simBalance = state.simBalance; saveCfg(); }
     log('All bets finished', 'info');
+    writeForm();
     render();
   }
 
@@ -258,12 +311,17 @@
    * 5. UI PANEL
    * ------------------------------------------------------------------ */
 
+  // [key, label, type, options, showIn]  showIn: 'sim' | 'real' | undefined (both)
   const FIELDS = [
-    ['token', 'API token (blank = use login)', 'password'],
-    ['currency', 'Currency (trx, usdt, btc…)', 'text'],
-    ['baseBet', 'Base bet (0 = test mode)', 'number'],
-    ['chance', 'Win chance %', 'number'],
+    ['mode', 'Mode', 'select', ['simulation', 'real']],
+    ['simBalance', 'Simulation balance', 'number', null, 'sim'],
+    ['token', 'API token (blank = use login)', 'password', null, 'real'],
+    ['currency', 'Currency (trx, usdt, btc…)', 'text', null, 'real'],
+    ['baseBet', 'Base bet', 'number'],
     ['condition', 'Roll', 'select', ['above', 'below']],
+    ['target', 'Target number', 'number'],
+    ['chance', 'Win chance %', 'number'],
+    ['multiplier', 'Payout', 'info'],
     ['onWin', 'On win', 'select', ['reset', 'increase']],
     ['onWinPct', '↳ increase by %', 'number'],
     ['onLoss', 'On loss', 'select', ['reset', 'increase']],
@@ -272,10 +330,11 @@
     ['stopLoss', 'Stop-loss amount', 'number'],
     ['maxBet', 'Max single bet (0 = off)', 'number'],
     ['maxBets', 'Max bets (0 = no limit)', 'number'],
-    ['delay', 'Delay between bets (ms)', 'number'],
-    ['parallel', 'Bets at once (1 = wait)', 'number'],
-    ['endpoint', 'API route', 'select', ['graphql', 'rest']],
+    ['maxSpeed', 'Max speed, bets/s (0 = no limit)', 'number'],
+    ['parallel', 'Bets at once (1 = wait)', 'number', null, 'real'],
+    ['maxErrors', 'Stop after errors in a row (0 = never)', 'number', null, 'real'],
   ];
+  const INPUTS = FIELDS.filter((f) => f[2] !== 'info');
 
   GM_addStyle(`
     #dab-panel{position:fixed;right:10px;bottom:10px;z-index:2147483647;width:min(310px,92vw);
@@ -289,6 +348,7 @@
     .dab-row label{flex:1;color:#b1bad3}
     .dab-row input,.dab-row select{width:120px;background:#0f212e;color:#fff;border:1px solid #2f4553;
       border-radius:4px;padding:3px 5px;font-size:12px}
+    .dab-row .dab-info{width:120px;text-align:right;color:#fff;font-weight:600}
     #dab-btn{width:100%;margin:8px 0;padding:8px;border:0;border-radius:6px;font-weight:700;
       cursor:pointer;background:#1fff20;color:#05080a}
     #dab-btn.stop{background:#ed4163;color:#fff}
@@ -297,18 +357,23 @@
       font:11px/1.35 ui-monospace,monospace}
     #dab-log .win{color:#1fff20} #dab-log .loss{color:#ed4163}
     #dab-log .err{color:#ff9f43} #dab-log .warn{color:#feca57} #dab-log .info{color:#54a0ff}
+    .dab-mode{font-size:10px;padding:1px 6px;border-radius:8px;margin-left:6px;background:#54a0ff;color:#05080a}
+    .dab-mode.real{background:#ed4163;color:#fff}
   `);
 
   const panel = document.createElement('div');
   panel.id = 'dab-panel';
   panel.innerHTML = `
-    <div id="dab-head"><span>🎲 Originals Elevated</span><span id="dab-toggle">–</span></div>
+    <div id="dab-head"><span>🎲 Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
+      <span id="dab-toggle">–</span></div>
     <div class="dab-body">
-      ${FIELDS.map(([key, label, type, opts]) => `
-        <div class="dab-row"><label for="dab-${key}">${label}</label>
+      ${FIELDS.map(([key, label, type, opts, showIn]) => `
+        <div class="dab-row" data-show="${showIn || ''}"><label for="dab-${key}">${label}</label>
           ${type === 'select'
             ? `<select id="dab-${key}">${opts.map((o) => `<option value="${o}">${o}</option>`).join('')}</select>`
-            : `<input id="dab-${key}" type="${type}" step="any" autocomplete="off">`}
+            : type === 'info'
+              ? `<span id="dab-${key}" class="dab-info"></span>`
+              : `<input id="dab-${key}" type="${type}" step="any" autocomplete="off">`}
         </div>`).join('')}
       <button id="dab-btn">START</button>
       <div id="dab-stats"></div>
@@ -319,39 +384,72 @@
   const $ = (id) => panel.querySelector('#dab-' + id);
 
   function writeForm() {
-    for (const [key] of FIELDS) $(key).value = cfg[key];
+    for (const [key] of INPUTS) $(key).value = cfg[key];
+    updateMultiplier();
+    updateVisibility();
   }
 
   function readForm() {
-    for (const [key, , type] of FIELDS) {
+    for (const [key, , type] of INPUTS) {
       const v = $(key).value;
       cfg[key] = type === 'number' ? (parseFloat(v) || 0) : v;
     }
+    // Target is the source of truth; chance follows it.
+    cfg.target = round4(cfg.target);
+    cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
+  }
+
+  // Keep target, chance and payout in sync while typing.
+  function syncFrom(key) {
+    const cond = $('condition').value;
+    if (key === 'target') {
+      const t = parseFloat($('target').value);
+      if (isFinite(t)) $('chance').value = chanceFromTarget(cond, t);
+    } else {
+      // chance typed, or roll direction flipped → keep chance, move target
+      const c = parseFloat($('chance').value);
+      if (isFinite(c)) $('target').value = targetFromChance(cond, c);
+    }
+    updateMultiplier();
+  }
+
+  function updateMultiplier() {
+    const c = parseFloat($('chance').value);
+    $('multiplier').textContent = c > 0 && c <= 100 ? 'x' + fmt(multiplierFor(c), 4) : '–';
+  }
+
+  function updateVisibility() {
+    const mode = $('mode').value === 'simulation' ? 'sim' : 'real';
+    panel.querySelectorAll('.dab-row[data-show]').forEach((row) => {
+      const show = row.dataset.show;
+      row.style.display = !show || show === mode ? '' : 'none';
+    });
+    const tag = $('modetag');
+    tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
+    tag.classList.toggle('real', mode === 'real');
   }
 
   function render() {
     const btn = $('btn');
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
-    for (const [key] of FIELDS) $(key).disabled = state.running;
+    for (const [key] of INPUTS) $(key).disabled = state.running;
 
-    const cur = (cfg.currency || '').toUpperCase();
+    const sim = isSim();
+    const cur = sim ? 'SIM' : (cfg.currency || '').toUpperCase();
     const secs = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
     const speed = secs > 0 ? (state.bets / secs).toFixed(1) : '0';
-    const ping = state.rttCount ? Math.round(state.rttSum / state.rttCount) : '–';
+    const ping = state.rttCount ? Math.round(state.rttSum / state.rttCount) + ' ms' : '–';
+
+    if (sim && state.startedAt) $('simBalance').value = state.simBalance;
+
     $('stats').innerHTML = `
       <span>Bets: ${state.bets}</span><span>Streak: ${state.streak}</span>
       <span>Wins: ${state.wins}</span><span>Losses: ${state.losses}</span>
       <span>Wagered: ${fmt(state.wagered)}</span><span>Next bet: ${fmt(state.bet)}</span>
-      <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping} ms</span>
+      <span>Speed: ${speed} bets/s</span><span>${sim ? 'Balance: ' + fmt(state.startedAt ? state.simBalance : cfg.simBalance, 2) : 'Avg reply: ' + ping}</span>
       <span style="grid-column:1/3;color:${state.profit >= 0 ? '#1fff20' : '#ed4163'}">
         Profit: ${state.profit >= 0 ? '+' : ''}${fmt(state.profit)} ${cur}</span>`;
-  }
-
-  // Redraw at most ~6 times a second while betting, so the page stays light.
-  function renderSoon() {
-    const now = performance.now();
-    if (now - state.lastRender > 150) { state.lastRender = now; render(); }
   }
 
   function log(msg, cls = '') {
@@ -368,9 +466,17 @@
     panel.classList.toggle('min');
     $('toggle').textContent = panel.classList.contains('min') ? '+' : '–';
   });
+  $('target').addEventListener('input', () => syncFrom('target'));
+  $('chance').addEventListener('input', () => syncFrom('chance'));
+  $('condition').addEventListener('change', () => syncFrom('condition'));
+  $('mode').addEventListener('change', () => { updateVisibility(); readForm(); render(); });
   panel.addEventListener('change', () => { if (!state.running) { readForm(); saveCfg(); } });
+
+  // Settings saved by older versions: make target/chance consistent.
+  if (!('target' in GM_getValue('cfg', {}))) cfg.target = targetFromChance(cfg.condition, cfg.chance);
+  cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
 
   writeForm();
   render();
-  log('Ready. Tip: test with base bet 0 first.', 'info');
+  log(`Ready (${isSim() ? 'simulation' : 'real'} mode). Tip: try your strategy in simulation first.`, 'info');
 })();
