@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.2.0
+// @version      0.3.0
 // @description  Dice control panel for Stake Originals. Your token never leaves Stake.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -22,6 +22,7 @@
 
   // Requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
+  const REST_API = location.origin + '/_api/casino/dice/roll';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -53,6 +54,7 @@
     maxBets: 0,         // 0 = no limit
     delay: 0,           // ms between bets (0 = as fast as Stake answers)
     parallel: 1,        // bets in flight at once (1 = wait for each result)
+    endpoint: 'graphql',// 'graphql' or 'rest'
   };
 
   let cfg = Object.assign({}, DEFAULTS, GM_getValue('cfg', {}));
@@ -60,6 +62,7 @@
 
   const state = {
     running: false, bets: 0, wins: 0, losses: 0, inflight: 0,
+    startedAt: 0, rttSum: 0, rttCount: 0, lastRender: 0,
     profit: 0, wagered: 0, bet: 0, streak: 0, errors: 0,
   };
 
@@ -88,6 +91,14 @@
    * 3. API CALL — one dice roll
    * ------------------------------------------------------------------ */
 
+  function errorText(json, res) {
+    return (json && (
+      (json.errors && json.errors[0] && json.errors[0].message) ||
+      (json.error && (json.error.message || json.error)) ||
+      json.message
+    )) || ('HTTP ' + res.status);
+  }
+
   async function roll(amount) {
     const token = getToken();
     if (!token) throw new Error('No token: log in, or paste your API token');
@@ -98,26 +109,28 @@
       ? round2(100 - cfg.chance)
       : round2(cfg.chance);
 
-    const res = await fetch(API, {
+    const vars = {
+      amount, target,
+      condition: cfg.condition,
+      currency: cfg.currency.trim().toLowerCase(),
+      identifier: rid(),
+    };
+
+    // Two routes to the same dice roll. "rest" is lighter; "graphql" is what the site uses.
+    const useRest = cfg.endpoint === 'rest';
+    const res = await fetch(useRest ? REST_API : API, {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json', 'x-access-token': token },
-      body: JSON.stringify({
-        query: DICE_MUTATION,
-        variables: {
-          amount, target,
-          condition: cfg.condition,
-          currency: cfg.currency.trim().toLowerCase(),
-          identifier: rid(),
-        },
-      }),
+      body: JSON.stringify(useRest ? vars : { query: DICE_MUTATION, variables: vars }),
     });
 
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
-    if (json.errors && json.errors.length) throw new Error(json.errors[0].message);
-    if (!json.data || !json.data.diceRoll) throw new Error('Unexpected response');
-    return json.data.diceRoll;
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json || (json.errors && json.errors.length)) throw new Error(errorText(json, res));
+
+    const d = json.diceRoll || (json.data && json.data.diceRoll);
+    if (!d || d.payoutMultiplier == null) throw new Error('Unexpected response');
+    return d;
   }
 
   /* ------------------------------------------------------------------ *
@@ -189,7 +202,10 @@
       state.inflight++;
       let r;
       try {
+        const t0 = performance.now();
         r = await roll(amount);
+        state.rttSum += performance.now() - t0;
+        state.rttCount++;
         state.errors = 0;
       } catch (e) {
         state.inflight--;
@@ -204,7 +220,7 @@
       // Always record the result, even if STOP was pressed meanwhile — the bet happened.
       const won = record(r);
       if (cfg.parallel === 1) state.bet = nextBet(won);
-      render();
+      renderSoon();
 
       if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) { stop('profit target reached'); break; }
 
@@ -223,6 +239,7 @@
 
     Object.assign(state, {
       running: true, bets: 0, wins: 0, losses: 0, inflight: 0,
+      startedAt: performance.now(), rttSum: 0, rttCount: 0,
       profit: 0, wagered: 0, streak: 0, errors: 0, bet: cfg.baseBet,
     });
     log(`Started (${cfg.parallel} bet${cfg.parallel > 1 ? 's' : ''} at once)`, 'info');
@@ -257,6 +274,7 @@
     ['maxBets', 'Max bets (0 = no limit)', 'number'],
     ['delay', 'Delay between bets (ms)', 'number'],
     ['parallel', 'Bets at once (1 = wait)', 'number'],
+    ['endpoint', 'API route', 'select', ['graphql', 'rest']],
   ];
 
   GM_addStyle(`
@@ -318,12 +336,22 @@
     for (const [key] of FIELDS) $(key).disabled = state.running;
 
     const cur = (cfg.currency || '').toUpperCase();
+    const secs = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
+    const speed = secs > 0 ? (state.bets / secs).toFixed(1) : '0';
+    const ping = state.rttCount ? Math.round(state.rttSum / state.rttCount) : '–';
     $('stats').innerHTML = `
       <span>Bets: ${state.bets}</span><span>Streak: ${state.streak}</span>
       <span>Wins: ${state.wins}</span><span>Losses: ${state.losses}</span>
       <span>Wagered: ${fmt(state.wagered)}</span><span>Next bet: ${fmt(state.bet)}</span>
+      <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping} ms</span>
       <span style="grid-column:1/3;color:${state.profit >= 0 ? '#1fff20' : '#ed4163'}">
         Profit: ${state.profit >= 0 ? '+' : ''}${fmt(state.profit)} ${cur}</span>`;
+  }
+
+  // Redraw at most ~6 times a second while betting, so the page stays light.
+  function renderSoon() {
+    const now = performance.now();
+    if (now - state.lastRender > 150) { state.lastRender = now; render(); }
   }
 
   function log(msg, cls = '') {
