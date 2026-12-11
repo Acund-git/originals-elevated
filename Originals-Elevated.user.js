@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.7.0
-// @description  Dice control panel for Stake Originals. Your token never leaves Stake.
+// @version      0.8.0
+// @description  Dice control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
 // @updateURL    https://raw.githubusercontent.com/Acund-git/originals-elevated/main/Originals-Elevated.user.js
@@ -10,6 +10,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
+// @grant        GM_xmlhttpRequest
+// @connect      api.coingecko.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -17,10 +19,10 @@
   'use strict';
 
   /* ------------------------------------------------------------------ *
-   * 1. CONFIG & STATE
+   * 1. CONSTANTS
    * ------------------------------------------------------------------ */
 
-  // Requests only ever go to the Stake site you are on (same origin).
+  // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
 
   const DICE_MUTATION = `
@@ -36,9 +38,19 @@
         state { ... on CasinoGameDice { result target condition } }
       }
     }`;
-
-  // Stake's own price list: value of 1 coin in each fiat currency.
   const RATE_QUERY = `query CurrencyRates { info { currencies { name idr } } }`;
+  const BALANCE_QUERY = `query UserBalances { user { id balances { available { amount currency } } } }`;
+  const SEED_MUTATION = `mutation RotateSeedPair($seed: String!) { rotateSeedPair(seed: $seed) { __typename } }`;
+
+  const WALLETS = [
+    ['idr', 'IDR'], ['usdt', 'USDT'], ['btc', 'BTC'], ['eth', 'ETH'], ['ltc', 'LTC'],
+    ['trx', 'TRX'], ['doge', 'DOGE'], ['bnb', 'BNB'], ['sol', 'SOL'], ['xrp', 'XRP'],
+  ];
+  const COINGECKO_IDS = {
+    usdt: 'tether', btc: 'bitcoin', eth: 'ethereum', ltc: 'litecoin', trx: 'tron',
+    doge: 'dogecoin', bnb: 'binancecoin', sol: 'solana', xrp: 'ripple',
+  };
+  const MAX_PARALLEL = 5; // "Max" speed: bets sent without waiting
 
   // "Acund 1.48x": 3 steps, each a multiple of the current base bet.
   // Win → next step. Win on the last step → back to the original base bet.
@@ -47,22 +59,22 @@
     { factor: 1,   target: 1.48 },
     { factor: 1.5, target: 1.29 },
     { factor: 2,   target: 1.13 },
-  ].map((s) => {
-    const chance = Math.round((99 / s.target) * 100) / 100; // closest chance Stake allows (2 decimals)
-    return Object.assign(s, { chance });
-  });
+  ].map((s) => Object.assign(s, { chance: Math.round((99 / s.target) * 100) / 100 }));
+
+  /* ------------------------------------------------------------------ *
+   * 2. SETTINGS, SESSION & STATE
+   * ------------------------------------------------------------------ */
 
   const DEFAULTS = {
     mode: 'simulation',   // 'simulation' (real 0-value bets, fake credit) or 'real'
-    token: '',            // blank = use your logged-in session cookie
-    currency: 'usdt',     // wallet coin the bets are placed in
-    idrRate: 0,           // IDR per 1 coin; 0 = use Stake's current rate
+    currency: 'idr',      // wallet the bets are placed in
+    idrRate: 0,           // IDR per 1 coin for crypto wallets; 0 = automatic
     simBalance: 10000000, // simulation credit (IDR)
     strategy: 'custom',   // 'custom' or 'acund148'
     baseBet: 0,           // IDR
-    condition: 'above',   // roll over / under
+    condition: 'above',
     target: 50.5,
-    chance: 49.5,         // win chance in % (always kept in sync with target)
+    chance: 49.5,         // always kept in sync with target
     onWin: 'reset',
     onWinPct: 0,
     onLoss: 'reset',
@@ -71,54 +83,65 @@
     stopLoss: 0,          // IDR, required for real-money bets
     maxBet: 0,            // IDR, 0 = off
     maxBets: 0,           // 0 = no limit
-    maxSpeed: 7,          // bets per second (0 = no limit)
-    parallel: 1,          // bets in flight at once (1 = wait for each result)
-    maxErrors: 3,         // stop after this many errors in a row (0 = never stop)
+    speed: 'normal',      // 'normal' (wait for Stake) or 'max' (5 at once, fixed bet only)
   };
 
-  let cfg = Object.assign({}, DEFAULTS, GM_getValue('cfg', {}));
+  const savedCfg = GM_getValue('cfg', {});
+  let cfg = Object.assign({}, DEFAULTS, savedCfg);
+  if (!cfg.v08) { cfg.currency = 'idr'; cfg.v08 = true; }           // switch to the IDR wallet once
+  if (!WALLETS.some((w) => w[0] === cfg.currency)) cfg.currency = 'idr';
+  if (!('target' in savedCfg)) cfg.target = cfg.condition === 'above' ? 100 - cfg.chance : cfg.chance;
   const saveCfg = () => GM_setValue('cfg', cfg);
 
-  const state = {
-    running: false, bets: 0, wins: 0, losses: 0, inflight: 0,
-    profit: 0, wagered: 0, streak: 0, errors: 0,
-    customBet: 0,                 // next bet for the custom strategy (IDR)
-    acund: { step: 0, base: 0 },  // Acund 1.48x progress
-    simBalance: 0, startedAt: 0, rttSum: 0, rttCount: 0, nextSlot: 0,
-    stakeRate: 0,                 // IDR per coin, from Stake
-    rate: 0,                      // rate used for the current run
-  };
-
-  // Session = what the graph and stats show. Keeps adding across runs (and reloads) until Reset.
-  const NEW_SESSION = () => ({ bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]] });
-  let sess = Object.assign(NEW_SESSION(), GM_getValue('sess', {}));
+  // Session = what the graph, records and stats show. Keeps adding until Reset.
+  const NEW_SESSION = () => ({
+    bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]],
+    streak: 0, maxWin: 0, maxLose: 0, peak: 0, trough: 0,
+  });
+  const savedSess = GM_getValue('sess', {});
+  let sess = Object.assign(NEW_SESSION(), savedSess);
+  if (!('peak' in savedSess)) { // older versions: work the records out from the graph
+    for (const p of sess.pts) { sess.peak = Math.max(sess.peak, p[1]); sess.trough = Math.min(sess.trough, p[1]); }
+  }
   let sessDirty = 0;
   const saveSess = () => { GM_setValue('sess', sess); sessDirty = 0; };
 
+  const state = {
+    running: false, active: 0, inflight: 0, doneResolve: null,
+    bets: 0, profit: 0, errors: 0, streak: 0,
+    customBet: 0, acund: { step: 0, base: 0 },
+    simBalance: 0, startedAt: 0, rttSum: 0, rttCount: 0,
+    rate: 0, rateSource: '',         // IDR per coin (crypto wallets)
+    balance: null, balanceErr: false, // real wallet balance, in the wallet's currency
+    seedPending: false, seedBusy: false,
+    maxNoteShown: false,
+  };
+
   const isSim = () => cfg.mode === 'simulation';
   const isAcund = () => cfg.strategy === 'acund148';
-  const coinName = () => (cfg.currency || '').trim().toUpperCase();
+  const isIdr = () => cfg.currency === 'idr';
+  const walletName = () => cfg.currency.toUpperCase();
 
   /* ------------------------------------------------------------------ *
-   * 2. HELPERS
+   * 3. HELPERS
    * ------------------------------------------------------------------ */
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const round8 = (n) => Math.round(n * 1e8) / 1e8;
   const round4 = (n) => Math.round(n * 1e4) / 1e4;
   const round2 = (n) => Math.round(n * 100) / 100;
-  const fmt = (n, d = 8) => {
-    const s = Number(n).toFixed(d).replace(/0+$/, '').replace(/\.$/, '');
-    return s === '-0' ? '0' : s;
-  };
-  const idr = (n) => {
-    const sign = n < 0 ? '-' : '';
-    return sign + 'Rp ' + Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
-  };
+
+  // Indonesian number style: 2.487.350 and 1.234,5
+  const num = (n, d = 2) => Number(n).toLocaleString('id-ID', { maximumFractionDigits: d });
+  const idr = (n) => (n < 0 ? '-' : '') + 'Rp ' + num(Math.abs(n));
   const signed = (s, n) => (n > 0 ? '+' : '') + s;
+  const xMult = (m) => 'x' + Number(m).toFixed(2);
+  const clock = () => new Date().toLocaleTimeString('en-GB');
+
+  const randomSeed = () =>
+    Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
   const rid = () =>
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-      b.toString(16).padStart(2, '0')).join('');
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
   // above: win if result > target → chance = 100 - target
   // below: win if result < target → chance = target
@@ -126,12 +149,16 @@
   const targetFromChance = (cond, c) => round4(cond === 'above' ? 100 - c : c);
   const multiplierFor = (chance) => Math.floor((99 / chance) * 1e4) / 1e4; // 1% house edge
 
-  // IDR ⇄ coin
-  const currentRate = () => (cfg.idrRate > 0 ? cfg.idrRate : state.stakeRate);
-  const toCoin = (idrAmount, rate = currentRate()) => (rate > 0 ? round8(idrAmount / rate) : 0);
+  // IDR → amount in the wallet's currency
+  const rateNow = () => (cfg.idrRate > 0 ? cfg.idrRate : state.rate);
+  function toWallet(idrAmount, rate = rateNow()) {
+    if (isIdr()) return round2(idrAmount);
+    return rate > 0 ? round8(idrAmount / rate) : 0;
+  }
 
+  // Your logged-in Stake session (a token saved by an older version is still used if present).
   function getToken() {
-    if (cfg.token.trim()) return cfg.token.trim();
+    if (savedCfg.token && savedCfg.token.trim()) return savedCfg.token.trim();
     const m = document.cookie.match(/(?:^|;\s*)session=([^;]+)/);
     return m ? decodeURIComponent(m[1]) : '';
   }
@@ -148,48 +175,84 @@
     const token = getToken();
     const headers = { 'content-type': 'application/json' };
     if (token) headers['x-access-token'] = token;
-    const res = await fetch(API, {
-      method: 'POST', credentials: 'include', headers, body: JSON.stringify(body),
-    });
+    const res = await fetch(API, { method: 'POST', credentials: 'include', headers, body: JSON.stringify(body) });
     const json = await res.json().catch(() => null);
     if (!res.ok || !json || (json.errors && json.errors.length)) throw new Error(errorText(json, res));
     return json.data;
   }
 
-  /* ------------------------------------------------------------------ *
-   * 3. RATE & ROLLS
-   * ------------------------------------------------------------------ */
-
-  async function fetchStakeRate() {
-    const coin = cfg.currency.trim().toLowerCase();
-    const data = await gql({ query: RATE_QUERY });
-    const list = data && data.info && data.info.currencies;
-    const c = list && list.find((x) => x.name === coin);
-    if (!c || !(c.idr > 0)) throw new Error('Stake has no IDR rate for ' + coin.toUpperCase());
-    state.stakeRate = c.idr;
-    return c.idr;
+  function gmGetJson(url) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 10000,
+        onload: (r) => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error('bad response')); } },
+        onerror: () => reject(new Error('network error')),
+        ontimeout: () => reject(new Error('timeout')),
+      });
+    });
   }
 
-  async function refreshRate(quiet) {
+  /* ------------------------------------------------------------------ *
+   * 4. STAKE: RATE, BALANCE, SEED, DICE
+   * ------------------------------------------------------------------ */
+
+  // Crypto wallets only: IDR price of 1 coin. Stake first, CoinGecko as backup.
+  async function refreshRate() {
+    if (isIdr()) { updateConversions(); return; }
+    const coin = cfg.currency;
     try {
-      const r = await fetchStakeRate();
-      if (!quiet) log(`Stake rate: 1 ${coinName()} = ${idr(r)}`, 'info');
+      const data = await gql({ query: RATE_QUERY });
+      const c = data && data.info && data.info.currencies && data.info.currencies.find((x) => x.name === coin);
+      if (!c || !(c.idr > 0)) throw new Error('no rate');
+      state.rate = c.idr; state.rateSource = 'Stake';
     } catch (e) {
-      if (!quiet || cfg.idrRate <= 0) log('Rate: ' + e.message, 'err');
+      try {
+        const id = COINGECKO_IDS[coin];
+        const j = await gmGetJson(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=idr`);
+        const r = j && j[id] && j[id].idr;
+        if (!(r > 0)) throw new Error('no rate');
+        state.rate = r; state.rateSource = 'CoinGecko';
+      } catch (e2) {
+        if (!(cfg.idrRate > 0)) log(`Couldn't load the ${walletName()} rate. Enter it in "IDR per 1 coin".`, 'err');
+      }
     }
     updateConversions();
   }
 
-  async function diceRoll(coinAmount, bet) {
-    if (!getToken()) throw new Error('No token: log in, or paste your API token');
+  async function refreshBalance() {
+    try {
+      const data = await gql({ query: BALANCE_QUERY });
+      const list = (data && data.user && data.user.balances) || [];
+      const b = list.find((x) => x.available && x.available.currency === cfg.currency);
+      state.balance = b ? Number(b.available.amount) : 0;
+      state.balanceErr = false;
+    } catch (e) {
+      if (!state.balanceErr) log('Balance: ' + e.message, 'err');
+      state.balanceErr = true;
+    }
+    updateBalanceBox();
+  }
+
+  async function changeSeed() {
+    state.seedBusy = true;
+    renderSeedButton();
+    try {
+      await gql({ query: SEED_MUTATION, variables: { seed: randomSeed() } });
+      log('Seed changed', 'info');
+    } catch (e) {
+      log('Seed change failed: ' + e.message, 'err');
+    }
+    state.seedBusy = false;
+    state.seedPending = false;
+    renderSeedButton();
+  }
+
+  async function diceRoll(walletAmount, bet) {
     const data = await gql({
       query: DICE_MUTATION,
       variables: {
-        amount: coinAmount,
-        target: bet.target,
-        condition: cfg.condition,
-        currency: cfg.currency.trim().toLowerCase(),
-        identifier: rid(),
+        amount: walletAmount, target: bet.target, condition: cfg.condition,
+        currency: cfg.currency, identifier: rid(),
       },
     });
     const d = data && data.diceRoll;
@@ -197,24 +260,23 @@
     return d;
   }
 
-  // Places one bet. Amounts are IDR; the coin amount is worked out from the rate.
-  // Simulation places a REAL 0-value bet (real result, real bet ID) and applies
-  // your simulated IDR amount to the simulation balance.
+  // One bet. Amounts are IDR. Simulation places a REAL 0-value bet (real result)
+  // and applies your simulated IDR amount to the simulation balance.
   async function placeBet(bet) {
-    const coin = isSim() ? 0 : toCoin(bet.amount, state.rate);
-    if (!isSim() && bet.amount > 0 && coin <= 0) throw new Error('Bet too small after conversion');
+    const wallet = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
+    if (!isSim() && bet.amount > 0 && wallet <= 0) throw new Error('Bet too small after conversion');
 
-    const d = await diceRoll(coin, bet);
+    const d = await diceRoll(wallet, bet);
     const result = d.state && d.state.result;
     const won = result != null
       ? (cfg.condition === 'above' ? result > bet.target : result < bet.target)
       : d.payoutMultiplier > 0;
     const mult = won ? (d.payoutMultiplier > 0 ? d.payoutMultiplier : bet.mult) : 0;
-    return { id: d.id, amount: bet.amount, coin, payout: round2(bet.amount * mult), mult, won, result };
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won };
   }
 
   /* ------------------------------------------------------------------ *
-   * 4. STRATEGIES
+   * 5. STRATEGIES
    * ------------------------------------------------------------------ */
 
   function makeBet(amount, chance, target) {
@@ -222,7 +284,6 @@
     return { amount: round2(amount), chance, target, mult: multiplierFor(chance) };
   }
 
-  // What the next bet is going to be.
   function planNext() {
     if (isAcund()) {
       const s = ACUND_STEPS[state.acund.step];
@@ -231,7 +292,6 @@
     return makeBet(state.customBet, cfg.chance, cfg.target);
   }
 
-  // Move the strategy forward after a result.
   function afterResult(won) {
     if (isAcund()) {
       const a = state.acund;
@@ -244,31 +304,33 @@
       }
       return;
     }
-    if (cfg.parallel > 1) return; // fixed bet in parallel mode
+    if (workerCount() > 1) return; // fixed bet at Max speed
     const mode = won ? cfg.onWin : cfg.onLoss;
     const pct = won ? cfg.onWinPct : cfg.onLossPct;
     state.customBet = mode === 'increase' ? round2(state.customBet * (1 + pct / 100)) : cfg.baseBet;
   }
 
+  function restartProgression() {
+    state.customBet = cfg.baseBet;
+    state.acund = { step: 0, base: cfg.baseBet };
+  }
+
+  // Max speed needs a fixed bet; everything else waits for each result.
+  const canMax = () => !isAcund() && cfg.onWin === 'reset' && cfg.onLoss === 'reset';
+  const workerCount = () => (cfg.speed === 'max' && canMax() ? MAX_PARALLEL : 1);
+
   /* ------------------------------------------------------------------ *
-   * 5. MAIN LOOP
+   * 6. MAIN LOOP
    * ------------------------------------------------------------------ */
 
   function validate() {
-    if (!cfg.currency.trim()) return 'Set your wallet coin (e.g. usdt)';
     if (cfg.baseBet < 0) return 'Base bet cannot be negative';
     if (!isAcund() && !(cfg.chance >= 0.0001 && cfg.chance <= 100))
       return 'Win chance must be 0.0001–100% (check target)';
-    if (!(cfg.parallel >= 1 && cfg.parallel <= 10)) return 'Bets at once must be 1–10';
-    if (!isAcund() && cfg.parallel > 1 && (cfg.onWin !== 'reset' || cfg.onLoss !== 'reset'))
-      return 'Bets at once > 1 only works with a fixed bet (On win/On loss = reset)';
-    if (cfg.maxSpeed < 0) return 'Max speed cannot be negative';
-
     if (isSim()) {
-      if (cfg.baseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
-    } else {
-      if (cfg.baseBet > 0 && !(cfg.stopLoss > 0))
-        return 'Set a stop-loss before betting real money';
+      if (!state.running && cfg.baseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
+    } else if (cfg.baseBet > 0 && !(cfg.stopLoss > 0)) {
+      return 'Set a stop-loss before betting real money';
     }
     return '';
   }
@@ -280,173 +342,163 @@
     render();
   }
 
-  function record(r, bet) {
-    const net = r.payout - r.amount;
+  function record(r) {
+    const net = round2(r.payout - r.amount);
     state.bets++;
-    state.wagered = round2(state.wagered + r.amount);
     state.profit = round2(state.profit + net);
+    state.streak = r.won ? (state.streak > 0 ? state.streak + 1 : 1) : (state.streak < 0 ? state.streak - 1 : -1);
 
-    // Session (graph + stats)
     sess.bets++;
     sess.wagered = round2(sess.wagered + r.amount);
     sess.profit = round2(sess.profit + net);
-    if (r.won) sess.wins++; else sess.losses++;
+    if (r.won) { sess.wins++; sess.streak = sess.streak > 0 ? sess.streak + 1 : 1; }
+    else       { sess.losses++; sess.streak = sess.streak < 0 ? sess.streak - 1 : -1; }
+    sess.maxWin = Math.max(sess.maxWin, sess.streak);
+    sess.maxLose = Math.max(sess.maxLose, -sess.streak);
+    sess.peak = Math.max(sess.peak, sess.profit);
+    sess.trough = Math.min(sess.trough, sess.profit);
     sess.pts.push([sess.bets, sess.profit]);
-    if (sess.pts.length > 4000) // keep the graph light: thin out old points, keep the last one
-      sess.pts = sess.pts.filter((pt, i, a) => i % 2 === 0 || i === a.length - 1);
+    if (sess.pts.length > 4000) sess.pts = sess.pts.filter((pt, i, a) => i % 2 === 0 || i === a.length - 1);
     if (++sessDirty >= 25) saveSess();
 
-    if (r.won) { state.wins++; state.streak = state.streak > 0 ? state.streak + 1 : 1; }
-    else       { state.losses++; state.streak = state.streak < 0 ? state.streak - 1 : -1; }
-
-    const roll = r.result != null ? fmt(r.result, 4) : '?';
-    const step = bet.step ? ` s${bet.step}` : '';
-    log(`#${state.bets}${step} ${r.won ? 'WIN ' : 'LOSS'} ${roll} x${fmt(bet.mult, 4)} | ${idr(r.amount)} | ` +
-        `${signed(idr(net), net)}` + (r.id ? ` | id ${r.id}` : ''),
-        r.won ? 'win' : 'loss');
+    logBet(r, net);
   }
 
-  // Keeps the overall pace at "Max speed" bets per second, shared by all workers.
-  async function pace() {
-    if (!(cfg.maxSpeed > 0)) return;
-    const gap = 1000 / cfg.maxSpeed;
-    const now = performance.now();
-    const at = Math.max(now, state.nextSlot);
-    state.nextSlot = at + gap;
-    if (at > now) await sleep(at - now);
+  function ensureWorkers() {
+    while (state.running && state.active < workerCount()) worker();
   }
 
-  // One worker = one bet at a time. "Bets at once" runs several workers together.
+  // One worker = one bet at a time. Max speed runs several workers together.
   async function worker() {
-    while (state.running) {
-      if (cfg.maxBets > 0 && state.bets + state.inflight >= cfg.maxBets) break;
+    state.active++;
+    try {
+      while (state.running) {
+        if (state.active > workerCount()) break; // speed lowered: extra workers leave
+        if (cfg.maxBets > 0 && state.bets + state.inflight >= cfg.maxBets) { stop('max number of bets reached'); break; }
 
-      await pace();
-      if (!state.running) break;
-
-      const bet = planNext();
-
-      // Safety checks BEFORE placing the bet.
-      // Bets still waiting for an answer are counted as if they all lose,
-      // so the stop-loss holds even with several bets in flight.
-      if (cfg.maxBet > 0 && bet.amount > cfg.maxBet) {
-        stop('next bet ' + idr(bet.amount) + ' is above max bet'); break;
-      }
-      if (cfg.stopLoss > 0 && state.profit - (state.inflight + 1) * bet.amount < -cfg.stopLoss) {
-        if (state.inflight === 0) { stop('next bet ' + idr(bet.amount) + ' could pass stop-loss'); break; }
-        await sleep(20);
-        continue;
-      }
-      if (isSim()) {
-        if (bet.amount > state.simBalance) { stop('not enough simulation balance'); break; }
-        state.simBalance = round2(state.simBalance - bet.amount); // reserve while in flight
-      }
-
-      let r = null;
-      state.inflight++;
-      try {
-        const t0 = performance.now();
-        r = await placeBet(bet);
-        state.rttSum += performance.now() - t0;
-        state.rttCount++;
-        state.errors = 0;
-      } catch (e) {
-        r = null;
-        log('Error: ' + e.message, 'err');
-      }
-      state.inflight--;
-
-      if (!r) {
-        if (isSim()) state.simBalance = round2(state.simBalance + bet.amount); // give the reserve back
-        state.errors++;
-        if (cfg.maxErrors > 0 && state.errors >= cfg.maxErrors) {
-          stop(`${cfg.maxErrors} error${cfg.maxErrors > 1 ? 's' : ''} in a row`);
-          break;
+        // Change seed between bets, once nothing is in flight.
+        if (state.seedPending) {
+          if (state.seedBusy || state.inflight > 0) { await sleep(20); continue; }
+          await changeSeed();
+          continue;
         }
-        await sleep(2000);
-        continue;
+
+        const bet = planNext();
+        const walletAmt = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
+
+        // Safety checks BEFORE placing the bet. Bets still in flight count as if they all lose.
+        if (cfg.maxBet > 0 && bet.amount > cfg.maxBet) { stop('next bet ' + idr(bet.amount) + ' is above max bet'); break; }
+        if (cfg.stopLoss > 0 && state.profit - (state.inflight + 1) * bet.amount < -cfg.stopLoss) {
+          if (state.inflight === 0) { stop('next bet ' + idr(bet.amount) + ' could pass stop-loss'); break; }
+          await sleep(20); continue;
+        }
+        if (isSim()) {
+          if (bet.amount > state.simBalance) { stop('not enough simulation balance'); break; }
+          state.simBalance = round2(state.simBalance - bet.amount); // reserve while in flight
+        } else if (state.balance != null && walletAmt * (state.inflight + 1) > state.balance + 1e-9) {
+          if (state.inflight === 0) { stop('not enough balance'); break; }
+          await sleep(20); continue;
+        }
+
+        let r = null, errMsg = '';
+        state.inflight++;
+        try {
+          const t0 = performance.now();
+          r = await placeBet(bet);
+          state.rttSum += performance.now() - t0;
+          state.rttCount++;
+          state.errors = 0;
+        } catch (e) {
+          errMsg = e.message || String(e);
+        }
+        state.inflight--;
+
+        if (!r) {
+          if (isSim()) state.simBalance = round2(state.simBalance + bet.amount); // give the reserve back
+          if (!isSim() && /insufficient|not enough|balance/i.test(errMsg)) {
+            log('Error: ' + errMsg, 'err');
+            stop('not enough balance');
+            break;
+          }
+          state.errors++;
+          log('Error: ' + errMsg, 'err');
+          await sleep(2000); // errors never stop the run; wait and try again
+          continue;
+        }
+
+        if (isSim()) state.simBalance = round2(state.simBalance + r.payout);
+        else if (state.balance != null) state.balance = round8(state.balance + r.wallet * (r.mult - 1));
+
+        record(r); // always recorded, even if STOP was pressed meanwhile — the bet happened
+        afterResult(r.won);
+        render();
+
+        if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) { stop('profit target reached'); break; }
       }
-      if (isSim()) state.simBalance = round2(state.simBalance + r.payout);
-
-      // Always record the result, even if STOP was pressed meanwhile — the bet happened.
-      record(r, bet);
-      afterResult(r.won);
-      render();
-
-      if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) { stop('profit target reached'); break; }
+    } finally {
+      state.active--;
+      if (state.active === 0 && state.doneResolve) { const done = state.doneResolve; state.doneResolve = null; done(); }
     }
   }
 
   async function run() {
-    if (state.inflight > 0) return log('Wait for pending bets to finish', 'warn');
+    if (state.active > 0) return log('Wait for pending bets to finish', 'warn');
     readForm();
-    cfg.parallel = Math.floor(cfg.parallel) || 1;
-    cfg.maxErrors = Math.max(0, Math.floor(cfg.maxErrors));
-    if (isAcund() && cfg.parallel > 1) {
-      cfg.parallel = 1;
-      log('Acund 1.48x needs each result first: Bets at once set to 1', 'warn');
-    }
     saveCfg();
-    writeForm();
     const problem = validate();
     if (problem) return log(problem, 'err');
 
-    // Rate: manual if set, otherwise Stake's current rate (refreshed now).
-    if (cfg.idrRate <= 0) await refreshRate(true);
-    state.rate = currentRate();
-    if (!isSim() && !(state.rate > 0))
-      return log('No IDR rate: enter "IDR per 1 ' + coinName() + '" manually', 'err');
-
+    if (!isIdr()) {
+      if (!(cfg.idrRate > 0)) await refreshRate();
+      state.rateRun = rateNow();
+      if (!isSim() && !(state.rateRun > 0)) return log(`No ${walletName()} rate: enter "IDR per 1 coin"`, 'err');
+    }
+    if (!isSim()) await refreshBalance();
     if (!isAcund() && (cfg.chance < 0.01 || cfg.chance > 98))
       log('Note: Stake dice may reject chances outside about 0.01–98%', 'warn');
+    if (cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
 
     Object.assign(state, {
-      running: true, bets: 0, wins: 0, losses: 0, inflight: 0,
-      profit: 0, wagered: 0, streak: 0, errors: 0,
-      customBet: cfg.baseBet, acund: { step: 0, base: cfg.baseBet },
-      simBalance: cfg.simBalance, startedAt: performance.now(),
-      rttSum: 0, rttCount: 0, nextSlot: 0,
+      running: true, inflight: 0, bets: 0, profit: 0, errors: 0, streak: 0,
+      simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0,
     });
+    restartProgression();
 
-    const what = isAcund()
-      ? 'Acund 1.48x'
-      : `${cfg.condition} ${fmt(cfg.target, 4)} (${fmt(cfg.chance, 4)}%, x${fmt(multiplierFor(cfg.chance), 4)})`;
-    const rateTxt = state.rate > 0 ? ` | 1 ${coinName()} = ${idr(state.rate)}` : '';
-    log(`Started — ${isSim() ? 'SIMULATION' : 'REAL'}, ${what}${rateTxt}`, 'info');
+    const what = isAcund() ? 'Acund 1.48x'
+      : `${cfg.condition} ${num(cfg.target, 4)} (${num(cfg.chance, 4)}%, ${xMult(multiplierFor(cfg.chance))})`;
+    log(`Started (${isSim() ? 'simulation' : 'REAL'}): ${what}`, 'info');
     render();
 
-    const workers = [];
-    for (let i = 0; i < cfg.parallel; i++) workers.push(worker());
-    await Promise.all(workers);
+    const done = new Promise((resolve) => { state.doneResolve = resolve; });
+    ensureWorkers();
+    await done;
 
-    stop('max number of bets reached'); // only logs if nothing else stopped it
+    stop(); // in case every worker left on its own
     if (isSim()) { cfg.simBalance = state.simBalance; saveCfg(); }
     saveSess();
-    log('All bets finished', 'info');
+    if (!isSim()) refreshBalance();
     writeForm();
     render();
   }
 
   /* ------------------------------------------------------------------ *
-   * 6. UI PANEL
+   * 7. UI PANEL
    * ------------------------------------------------------------------ */
 
-  // [key, label, type, options, show]  show: { mode: 'sim'|'real', strat: 'custom'|'acund' }
+  // [key, label, type, options, show]  show: { mode: 'sim'|'real', strat: 'custom'|'acund', wallet: 'crypto' }
   const FIELDS = [
     ['mode', 'Mode', 'select', ['simulation', 'real']],
-    ['simBalance', 'Simulation balance (IDR)', 'number', null, { mode: 'sim' }],
-    ['token', 'API token (blank = use login)', 'password'],
-    ['currency', 'Wallet coin (usdt, trx…)', 'text'],
-    ['idrRate', 'IDR per 1 coin (0 = Stake rate)', 'number'],
-    ['rateInfo', 'Stake rate', 'info'],
+    ['simBalance', 'Set sim balance (IDR)', 'number', null, { mode: 'sim' }],
+    ['currency', 'Wallet', 'select', WALLETS],
+    ['idrRate', 'IDR per 1 coin (0 = auto)', 'number', null, { wallet: 'crypto' }],
+    ['rateInfo', 'Rate', 'info', null, { wallet: 'crypto' }],
     ['strategy', 'Strategy', 'select', [['custom', 'Custom'], ['acund148', 'Acund 1.48x']]],
     ['baseBet', 'Base bet (IDR)', 'number'],
-    ['baseCoin', '↳ converted', 'info'],
+    ['baseCoin', '↳ converted', 'info', null, { wallet: 'crypto' }],
     ['condition', 'Roll', 'select', ['above', 'below']],
     ['target', 'Target number', 'number', null, { strat: 'custom' }],
     ['chance', 'Win chance %', 'number', null, { strat: 'custom' }],
     ['multiplier', 'Payout', 'info', null, { strat: 'custom' }],
-    ['acundInfo', 'Steps', 'info', null, { strat: 'acund' }],
     ['onWin', 'On win', 'select', ['reset', 'increase'], { strat: 'custom' }],
     ['onWinPct', '↳ increase by %', 'number', null, { strat: 'custom' }],
     ['onLoss', 'On loss', 'select', ['reset', 'increase'], { strat: 'custom' }],
@@ -455,11 +507,10 @@
     ['stopLoss', 'Stop-loss (IDR)', 'number'],
     ['maxBet', 'Max single bet (IDR, 0 = off)', 'number'],
     ['maxBets', 'Max bets (0 = no limit)', 'number'],
-    ['maxSpeed', 'Max speed, bets/s (0 = no limit)', 'number'],
-    ['parallel', 'Bets at once (1 = wait)', 'number', null, { strat: 'custom' }],
-    ['maxErrors', 'Stop after errors in a row (0 = never)', 'number'],
+    ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']]],
   ];
   const INPUTS = FIELDS.filter((f) => f[2] !== 'info');
+  const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance']; // everything else can change live
 
   GM_addStyle(`
     #dab-panel{position:fixed;right:10px;bottom:10px;z-index:2147483647;width:min(320px,92vw);
@@ -470,7 +521,24 @@
       background:#213743;border-radius:10px 10px 0 0;cursor:grab;font-weight:600;
       touch-action:none;user-select:none;-webkit-user-select:none}
     #dab-head.dragging{cursor:grabbing}
-    #dab-graphhead{display:flex;justify-content:space-between;align-items:center;margin:4px 0 2px}
+    .dab-body{padding:8px 10px}
+    #dab-balbox{background:#0f212e;border-radius:6px;padding:8px 10px;margin-bottom:8px}
+    #dab-balrow{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+    #dab-balrow span:first-child{color:#b1bad3}
+    #dab-bal{font-size:16px;font-weight:700;color:#fff;text-align:right}
+    #dab-simbal{text-align:right;font-size:11px;color:#54a0ff;margin-top:2px}
+    .dab-row{display:flex;justify-content:space-between;align-items:center;gap:6px;margin:3px 0}
+    .dab-row label{flex:1;color:#b1bad3}
+    .dab-row input,.dab-row select{width:130px;background:#0f212e;color:#fff;border:1px solid #2f4553;
+      border-radius:4px;padding:3px 5px;font-size:12px}
+    .dab-row input:disabled,.dab-row select:disabled{opacity:.55}
+    .dab-row .dab-info{max-width:180px;text-align:right;color:#fff;font-weight:600}
+    #dab-btns{display:grid;grid-template-columns:2fr 1fr;gap:6px;margin:8px 0}
+    #dab-btn{padding:8px;border:0;border-radius:6px;font-weight:700;cursor:pointer;background:#1fff20;color:#05080a}
+    #dab-btn.stop{background:#ed4163;color:#fff}
+    #dab-seed{padding:8px 4px;border:0;border-radius:6px;cursor:pointer;background:#2f4553;color:#fff;font-size:12px}
+    #dab-seed:disabled{opacity:.6;cursor:default}
+    #dab-graphhead{display:flex;justify-content:space-between;align-items:center;margin:2px 0}
     #dab-graphhead span{color:#b1bad3}
     #dab-reset{height:22px;padding:0 8px;font-size:11px;color:#b1bad3;border:1px solid #2f4553;
       background:#0f212e;border-radius:4px;cursor:pointer}
@@ -479,21 +547,22 @@
     #dab-graph{width:100%;height:100%;display:block;touch-action:none}
     #dab-tip{position:absolute;top:6px;left:6px;display:none;background:#213743;border:1px solid #2f4553;
       border-radius:4px;padding:2px 6px;font-size:11px;pointer-events:none;white-space:nowrap}
-    .dab-body{padding:8px 10px}
-    .dab-row{display:flex;justify-content:space-between;align-items:center;gap:6px;margin:3px 0}
-    .dab-row label{flex:1;color:#b1bad3}
-    .dab-row input,.dab-row select{width:125px;background:#0f212e;color:#fff;border:1px solid #2f4553;
-      border-radius:4px;padding:3px 5px;font-size:12px}
-    .dab-row .dab-info{max-width:170px;text-align:right;color:#fff;font-weight:600}
-    #dab-btn{width:100%;margin:8px 0;padding:8px;border:0;border-radius:6px;font-weight:700;
-      cursor:pointer;background:#1fff20;color:#05080a}
-    #dab-btn.stop{background:#ed4163;color:#fff}
-    #dab-stats{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin:6px 0}
+    #dab-records{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+    .dab-tile{background:#0f212e;border-radius:6px;padding:5px 8px}
+    .dab-tile div:first-child{color:#b1bad3;font-size:11px}
+    .dab-tile div:last-child{font-weight:700;font-size:13px}
+    #dab-stats{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin:8px 0 6px}
     #dab-stats .full{grid-column:1/3}
-    #dab-log{background:#0f212e;border-radius:6px;padding:6px;height:140px;overflow:auto;
+    #dab-logbox{background:#0f212e;border-radius:6px;padding:2px 6px;height:170px;overflow:auto;
       font:11px/1.35 ui-monospace,monospace}
-    #dab-log .win{color:#1fff20} #dab-log .loss{color:#ed4163}
-    #dab-log .err{color:#ff9f43} #dab-log .warn{color:#feca57} #dab-log .info{color:#54a0ff}
+    #dab-logbox table{width:100%;border-collapse:collapse;table-layout:fixed;font:inherit;color:inherit}
+    #dab-logbox th,#dab-logbox td{font:inherit}
+    #dab-logbox th{position:sticky;top:0;background:#0f212e;color:#7a8ea0;font-weight:400;text-align:right;padding:3px 0}
+    #dab-logbox th:first-child,#dab-logbox td:first-child{text-align:left;color:#b1bad3;width:27%}
+    #dab-logbox td{text-align:right;padding:2px 0;border-top:1px solid #1a2c38;overflow:hidden;text-overflow:ellipsis}
+    #dab-logbox .win{color:#1fff20} #dab-logbox .loss{color:#ed4163}
+    #dab-logbox .err{color:#ff9f43} #dab-logbox .warn{color:#feca57} #dab-logbox .info{color:#54a0ff}
+    #dab-logbox td.msg{white-space:normal;text-align:right}
     .dab-mode{font-size:10px;padding:1px 6px;border-radius:8px;margin-left:6px;background:#54a0ff;color:#05080a}
     .dab-mode.real{background:#ed4163;color:#fff}
   `);
@@ -506,11 +575,15 @@
   const panel = document.createElement('div');
   panel.id = 'dab-panel';
   panel.innerHTML = `
-    <div id="dab-head" title="Drag to move, tap to collapse"><span><span style="color:#7a8ea0;margin-right:4px">⠿</span>Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
+    <div id="dab-head" title="Drag to move, tap to collapse">
+      <span><span style="color:#7a8ea0;margin-right:4px">⠿</span>Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
       <span id="dab-toggle">–</span></div>
     <div class="dab-body">
+      <div id="dab-balbox"><div id="dab-balrow"><span>Balance</span><span id="dab-bal">…</span></div>
+        <div id="dab-simbal"></div></div>
       ${FIELDS.map(([key, label, type, opts, show]) => `
-        <div class="dab-row" data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}">
+        <div class="dab-row" data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}"
+             data-wallet="${(show && show.wallet) || ''}">
           <label for="dab-${key}">${label}</label>
           ${type === 'select'
             ? `<select id="dab-${key}">${opts.map(optionHtml).join('')}</select>`
@@ -518,12 +591,15 @@
               ? `<span id="dab-${key}" class="dab-info"></span>`
               : `<input id="dab-${key}" type="${type}" step="any" autocomplete="off">`}
         </div>`).join('')}
-      <button id="dab-btn">START</button>
-      <div id="dab-graphhead"><span>Profit (since reset)</span><button id="dab-reset" title="Clear graph and stats">↻ Reset</button></div>
+      <div id="dab-btns"><button id="dab-btn">START</button><button id="dab-seed">↻ Change seed</button></div>
+      <div id="dab-graphhead"><span>Profit (since reset)</span><button id="dab-reset" title="Clear graph, records and stats">↻ Reset</button></div>
       <div id="dab-sessprofit">Rp 0</div>
       <div id="dab-graphbox"><canvas id="dab-graph"></canvas><div id="dab-tip"></div></div>
+      <div id="dab-records"></div>
       <div id="dab-stats"></div>
-      <div id="dab-log"></div>
+      <div id="dab-logbox"><table>
+        <thead><tr><th>Time</th><th>Bet</th><th>Payout</th><th>Profit</th></tr></thead>
+        <tbody id="dab-log"></tbody></table></div>
     </div>`;
   document.body.appendChild(panel);
 
@@ -541,19 +617,16 @@
       const v = $(key).value;
       cfg[key] = type === 'number' ? (parseFloat(v) || 0) : v;
     }
-    // Target is the source of truth; chance follows it.
-    cfg.target = round4(cfg.target);
+    cfg.target = round4(cfg.target); // target is the source of truth; chance follows it
     cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
   }
 
-  // Keep target, chance and payout in sync while typing.
   function syncFrom(key) {
     const cond = $('condition').value;
     if (key === 'target') {
       const t = parseFloat($('target').value);
       if (isFinite(t)) $('chance').value = chanceFromTarget(cond, t);
     } else {
-      // chance typed, or roll direction flipped → keep chance, move target
       const c = parseFloat($('chance').value);
       if (isFinite(c)) $('target').value = targetFromChance(cond, c);
     }
@@ -562,73 +635,124 @@
 
   function updateMultiplier() {
     const c = parseFloat($('chance').value);
-    $('multiplier').textContent = c > 0 && c <= 100 ? 'x' + fmt(multiplierFor(c), 4) : '–';
+    $('multiplier').textContent = c > 0 && c <= 100 ? xMult(multiplierFor(c)) : '–';
   }
 
-  // Live IDR → coin conversion next to the base bet, and the rate in use.
   function updateConversions() {
-    const coin = ($('currency').value || '').trim().toUpperCase() || 'COIN';
+    if (isIdr()) return;
+    const coin = walletName();
     const manual = parseFloat($('idrRate').value) || 0;
-    const rate = manual > 0 ? manual : state.stakeRate;
-    $('rateInfo').textContent = state.stakeRate > 0
-      ? `1 ${coin} = ${idr(state.stakeRate)}${manual > 0 ? ' (using manual)' : ''}`
-      : (manual > 0 ? 'using manual rate' : 'not loaded');
+    const rate = manual > 0 ? manual : state.rate;
+    $('rateInfo').textContent = manual > 0 ? 'using your rate'
+      : state.rate > 0 ? `1 ${coin} = ${idr(state.rate)} (${state.rateSource})` : 'loading…';
     const base = parseFloat($('baseBet').value) || 0;
-    $('baseCoin').textContent = rate > 0 ? `≈ ${fmt(toCoin(base, rate))} ${coin}` : '–';
-    $('acundInfo').textContent = ACUND_STEPS
-      .map((s, i) => `${i + 1}) ${s.factor}×B @x${fmt(multiplierFor(s.chance), 4)}`).join('  ');
+    $('baseCoin').textContent = rate > 0 ? `≈ ${num(round8(base / rate), 8)} ${coin}` : '–';
+    updateBalanceBox();
+  }
+
+  function updateBalanceBox() {
+    let txt = '…';
+    if (state.balance != null) {
+      if (isIdr()) txt = idr(state.balance);
+      else {
+        const rate = rateNow();
+        txt = `${num(state.balance, 8)} ${walletName()}` + (rate > 0 ? ` ≈ ${idr(state.balance * rate)}` : '');
+      }
+    } else if (state.balanceErr) txt = '–';
+    $('bal').textContent = txt;
+    const simBal = state.running ? state.simBalance : cfg.simBalance;
+    $('simbal').textContent = isSim() ? 'Sim: ' + idr(simBal) : '';
+    $('simbal').style.display = isSim() ? '' : 'none';
   }
 
   function updateVisibility() {
     const mode = $('mode').value === 'simulation' ? 'sim' : 'real';
     const strat = $('strategy').value === 'acund148' ? 'acund' : 'custom';
+    const wallet = $('currency').value === 'idr' ? 'idr' : 'crypto';
     panel.querySelectorAll('.dab-row').forEach((row) => {
-      const m = row.dataset.mode, s = row.dataset.strat;
-      row.style.display = (!m || m === mode) && (!s || s === strat) ? '' : 'none';
+      const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet;
+      row.style.display = (!m || m === mode) && (!s || s === strat) && (!w || w === wallet) ? '' : 'none';
     });
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
     tag.classList.toggle('real', mode === 'real');
   }
 
+  function renderSeedButton() {
+    const b = $('seed');
+    const waiting = state.seedPending || state.seedBusy;
+    b.disabled = waiting;
+    b.textContent = waiting ? 'Changing…' : '↻ Change seed';
+  }
+
   function render() {
     const btn = $('btn');
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
-    for (const [key] of INPUTS) $(key).disabled = state.running;
+    for (const [key] of INPUTS) $(key).disabled = state.running && LOCKED_WHILE_RUNNING.includes(key);
 
-    const sim = isSim();
     const secs = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
-    const speed = secs > 0 ? (state.bets / secs).toFixed(1) : '0';
-    const ping = state.rttCount ? Math.round(state.rttSum / state.rttCount) + ' ms' : '–';
-    const rate = state.rate || currentRate();
-    const inCoin = (n) => (rate > 0 ? ` (${signed(fmt(toCoin(n, rate)), n)} ${coinName()})` : '');
-
-    if (sim && state.startedAt) $('simBalance').value = state.simBalance;
+    const speed = secs > 0 ? num(state.bets / secs, 1) : '0';
+    const ping = state.rttCount ? num(Math.round(state.rttSum / state.rttCount), 0) + ' ms' : '–';
 
     let next = '–';
     if (state.startedAt) {
       const b = planNext();
-      next = `${idr(b.amount)} @x${fmt(b.mult, 4)}` + (b.step ? ` (step ${b.step}, base ${idr(state.acund.base)})` : '');
+      next = `${idr(b.amount)} @${xMult(b.mult)}` + (b.step ? ` (step ${b.step}, base ${idr(state.acund.base)})` : '');
     }
 
     const sp = $('sessprofit');
-    sp.textContent = signed(idr(sess.profit), sess.profit) + (sim ? '' : inCoin(sess.profit));
+    sp.textContent = signed(idr(sess.profit), sess.profit);
     sp.style.color = sess.profit >= 0 ? '#1fff20' : '#ed4163';
 
+    $('records').innerHTML = `
+      <div class="dab-tile"><div>Longest win streak</div><div style="color:#1fff20">${num(sess.maxWin, 0)}</div></div>
+      <div class="dab-tile"><div>Longest lose streak</div><div style="color:#ed4163">${num(sess.maxLose, 0)}</div></div>
+      <div class="dab-tile"><div>Highest profit</div><div style="color:#1fff20">${signed(idr(sess.peak), sess.peak)}</div></div>
+      <div class="dab-tile"><div>Lowest loss</div><div style="color:#ed4163">${idr(sess.trough)}</div></div>`;
+
     $('stats').innerHTML = `
-      <span>Bets: ${sess.bets}</span><span>Streak: ${state.streak}</span>
-      <span style="color:#1fff20">Wins: ${sess.wins}</span><span style="color:#ed4163">Losses: ${sess.losses}</span>
+      <span>Bets: ${num(sess.bets, 0)}</span><span>Streak: ${state.streak}</span>
+      <span style="color:#1fff20">Wins: ${num(sess.wins, 0)}</span><span style="color:#ed4163">Losses: ${num(sess.losses, 0)}</span>
       <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping}</span>
       <span class="full">Wagered: ${idr(sess.wagered)}</span>
-      <span class="full">This run: ${signed(idr(state.profit), state.profit)} in ${state.bets} bets</span>
-      <span class="full">Next: ${next}</span>
-      ${sim ? `<span class="full">Sim balance: ${idr(state.startedAt ? state.simBalance : cfg.simBalance)}</span>` : ''}`;
+      <span class="full">This run: ${signed(idr(state.profit), state.profit)} in ${num(state.bets, 0)} bets</span>
+      <span class="full">Next: ${next}</span>`;
 
+    updateBalanceBox();
+    renderSeedButton();
     drawGraphSoon();
   }
 
-  /* ---------- PnL graph (green above 0, red below, like Stake's live stats) ---------- */
+  /* ---------- bet log (newest on top, last 50 rows) ---------- */
+
+  function addRow(tr) {
+    const body = $('log');
+    body.prepend(tr);
+    while (body.childElementCount > 50) body.lastChild.remove();
+  }
+
+  function logBet(r, net) {
+    const cls = r.won ? 'win' : 'loss';
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${clock()}</td><td>${num(r.amount)}</td><td class="${cls}">${xMult(r.mult)}</td>` +
+      `<td class="${cls}">${signed(num(net), net)}</td>`;
+    addRow(tr);
+  }
+
+  function log(msg, cls = 'info') {
+    const tr = document.createElement('tr');
+    const td1 = document.createElement('td');
+    td1.textContent = clock();
+    const td2 = document.createElement('td');
+    td2.colSpan = 3;
+    td2.className = 'msg ' + cls;
+    td2.textContent = msg;
+    tr.append(td1, td2);
+    addRow(tr);
+  }
+
+  /* ---------- PnL graph (green above 0, red below) ---------- */
 
   let graphHover = null, lastGraphDraw = 0, graphTimer = null;
 
@@ -641,7 +765,7 @@
   function drawGraph() {
     const cv = $('graph');
     const W = cv.clientWidth, H = cv.clientHeight;
-    if (!W || !H) return; // panel collapsed
+    if (!W || !H) return;
     const dpr = window.devicePixelRatio || 1;
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
       cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
@@ -659,10 +783,7 @@
     const Y = (v) => pad + ((mx - v) * (H - 2 * pad)) / range;
     const zero = Y(0);
 
-    const line = () => {
-      x.beginPath();
-      pts.forEach((p, i) => (i ? x.lineTo(X(p[0]), Y(p[1])) : x.moveTo(X(p[0]), Y(p[1]))));
-    };
+    const line = () => { x.beginPath(); pts.forEach((p, i) => (i ? x.lineTo(X(p[0]), Y(p[1])) : x.moveTo(X(p[0]), Y(p[1])))); };
     const area = () => { line(); x.lineTo(X(pts[pts.length - 1][0]), zero); x.lineTo(X(0), zero); x.closePath(); };
 
     [[0, zero, 'rgba(31,255,32,0.18)', '#1fff20'], [zero, H, 'rgba(237,65,99,0.20)', '#ed4163']]
@@ -685,7 +806,7 @@
       x.fillStyle = p[1] >= 0 ? '#1fff20' : '#ed4163'; x.fill();
       x.lineWidth = 2; x.strokeStyle = '#0f212e'; x.stroke();
       tip.style.display = 'block';
-      tip.textContent = `Bet #${p[0]}  ${signed(idr(p[1]), p[1])}`;
+      tip.textContent = `Bet #${num(p[0], 0)}  ${signed(idr(p[1]), p[1])}`;
       tip.style.color = p[1] >= 0 ? '#1fff20' : '#ed4163';
     } else {
       tip.style.display = 'none';
@@ -696,23 +817,64 @@
     const r = $('graph').getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 8) / (r.width - 16)));
     const pts = sess.pts, target = frac * (pts[pts.length - 1][0] || 0);
-    let lo = 0, hi = pts.length - 1; // nearest point by bet number
+    let lo = 0, hi = pts.length - 1;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid][0] < target) lo = mid + 1; else hi = mid; }
     if (lo > 0 && Math.abs(pts[lo - 1][0] - target) < Math.abs(pts[lo][0] - target)) lo--;
     graphHover = lo;
     drawGraph();
   }
 
-  function log(msg, cls = '') {
-    const box = $('log');
-    const line = document.createElement('div');
-    line.className = cls;
-    line.textContent = new Date().toLocaleTimeString() + ' ' + msg;
-    box.prepend(line);
-    while (box.childElementCount > 50) box.lastChild.remove();
-  }
+  /* ---------- events ---------- */
 
   $('btn').addEventListener('click', () => (state.running ? stop('by user') : run()));
+
+  $('seed').addEventListener('click', () => {
+    if (state.seedPending || state.seedBusy) return;
+    if (state.running) { state.seedPending = true; renderSeedButton(); } // changed between bets
+    else changeSeed();
+  });
+
+  $('target').addEventListener('input', () => syncFrom('target'));
+  $('chance').addEventListener('input', () => syncFrom('chance'));
+  $('condition').addEventListener('change', () => syncFrom('condition'));
+  $('baseBet').addEventListener('input', updateConversions);
+  $('idrRate').addEventListener('input', updateConversions);
+
+  // Settings apply straight away, also during a run (from the next bet).
+  panel.addEventListener('change', (e) => {
+    if (!e.target.id || !e.target.id.startsWith('dab-')) return;
+    const prev = { strategy: cfg.strategy, baseBet: cfg.baseBet, speed: cfg.speed, currency: cfg.currency,
+      onWin: cfg.onWin, onLoss: cfg.onLoss };
+    readForm();
+    saveCfg();
+    updateVisibility();
+
+    if (cfg.currency !== prev.currency) { state.balance = null; refreshRate(); refreshBalance(); }
+
+    if (state.running) {
+      const problem = validate();
+      if (problem) { stop(problem); return; }
+      if (cfg.strategy !== prev.strategy || cfg.baseBet !== prev.baseBet) {
+        restartProgression();
+        log(`Changed: restart at step 1, base ${idr(cfg.baseBet)}`, 'info');
+      }
+      if (cfg.speed !== prev.speed || cfg.strategy !== prev.strategy || cfg.onWin !== prev.onWin || cfg.onLoss !== prev.onLoss) {
+        if (cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
+        ensureWorkers();
+      }
+    }
+    updateConversions();
+    render();
+  });
+
+  $('reset').addEventListener('click', () => {
+    sess = NEW_SESSION();
+    saveSess();
+    graphHover = null;
+    log('Graph, records and stats reset', 'info');
+    render();
+  });
+
   function toggleMin() {
     panel.classList.toggle('min');
     $('toggle').textContent = panel.classList.contains('min') ? '+' : '–';
@@ -767,32 +929,13 @@
     drawGraph();
   });
 
-  // --- Graph: hover / hold to read, Reset to clear ---
   const cvs = $('graph');
   cvs.addEventListener('pointermove', graphPointer);
   cvs.addEventListener('pointerdown', graphPointer);
   cvs.addEventListener('pointerleave', () => { graphHover = null; drawGraph(); });
   cvs.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') { graphHover = null; drawGraph(); } });
-  $('reset').addEventListener('click', () => {
-    sess = NEW_SESSION();
-    saveSess();
-    graphHover = null;
-    log('Graph and stats reset', 'info');
-    render();
-  });
-  $('target').addEventListener('input', () => syncFrom('target'));
-  $('chance').addEventListener('input', () => syncFrom('chance'));
-  $('condition').addEventListener('change', () => syncFrom('condition'));
-  $('baseBet').addEventListener('input', updateConversions);
-  $('idrRate').addEventListener('input', updateConversions);
-  $('currency').addEventListener('change', () => { readForm(); saveCfg(); refreshRate(false); });
-  $('mode').addEventListener('change', updateVisibility);
-  $('strategy').addEventListener('change', updateVisibility);
-  panel.addEventListener('change', () => { if (!state.running) { readForm(); saveCfg(); render(); } });
 
-  // Settings saved by older versions: make target/chance consistent.
-  if (!('target' in GM_getValue('cfg', {}))) cfg.target = targetFromChance(cfg.condition, cfg.chance);
-  cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
+  /* ---------- start up ---------- */
 
   const savedPos = GM_getValue('pos', null);
   if (savedPos) placePanel(savedPos.left, savedPos.top);
@@ -800,5 +943,7 @@
   writeForm();
   render();
   log(`Ready (${isSim() ? 'simulation' : 'real'} mode). Amounts are in IDR.`, 'info');
-  refreshRate(false);
+  refreshBalance();
+  refreshRate();
+  setInterval(() => { if (!document.hidden) refreshBalance(); }, 5000);
 })();
