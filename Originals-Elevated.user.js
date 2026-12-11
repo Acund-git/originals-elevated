@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.4.0
+// @version      0.5.0
 // @description  Dice control panel for Stake Originals. Your token never leaves Stake.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -38,7 +38,7 @@
     }`;
 
   const DEFAULTS = {
-    mode: 'simulation',   // 'simulation' (fake credit) or 'real'
+    mode: 'simulation',   // 'simulation' (real 0-value bets, fake credit) or 'real'
     token: '',            // blank = use your logged-in session cookie
     currency: 'trx',
     simBalance: 10000000, // simulation credit
@@ -136,14 +136,16 @@
     return d;
   }
 
-  // Same rules as Stake dice (1% house edge), using a fair random number.
-  // Results have 4 decimals so tiny chances like 0.0001% are simulated correctly.
-  function simRoll(amount) {
-    const r = crypto.getRandomValues(new Uint32Array(1))[0] / 4294967296;
-    const result = Math.floor(r * 1000001) / 10000; // 0.0000 – 100.0000
-    const won = cfg.condition === 'above' ? result > cfg.target : result < cfg.target;
-    const mult = won ? multiplierFor(cfg.chance) : 0;
-    return { amount, payout: round8(amount * mult), payoutMultiplier: mult, state: { result } };
+  // Simulation: places a REAL 0-value bet on Stake (real result, real bet ID),
+  // then works out what your simulated bet amount would have paid.
+  async function simRoll(amount) {
+    const d = await realRoll(0);
+    const result = d.state && d.state.result;
+    const won = result != null
+      ? (cfg.condition === 'above' ? result > cfg.target : result < cfg.target)
+      : d.payoutMultiplier > 0;
+    const mult = won ? (d.payoutMultiplier > 0 ? d.payoutMultiplier : multiplierFor(cfg.chance)) : 0;
+    return { id: d.id, amount, payout: round8(amount * mult), payoutMultiplier: mult, state: d.state };
   }
 
   /* ------------------------------------------------------------------ *
@@ -159,10 +161,10 @@
       return 'Bets at once > 1 only works with a fixed bet (On win/On loss = reset)';
     if (cfg.maxSpeed < 0) return 'Max speed cannot be negative';
 
+    if (!cfg.currency.trim()) return 'Set a currency';
     if (isSim()) {
       if (cfg.baseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
     } else {
-      if (!cfg.currency.trim()) return 'Set a currency';
       if (cfg.baseBet > 0 && !(cfg.stopLoss > 0))
         return 'Set a stop-loss before betting real money';
     }
@@ -195,7 +197,8 @@
     else     { state.losses++; state.streak = state.streak < 0 ? state.streak - 1 : -1; }
 
     const result = r.state && r.state.result != null ? fmt(r.state.result, 4) : '?';
-    log(`#${state.bets} ${won ? 'WIN ' : 'LOSS'} roll ${result} | bet ${fmt(r.amount)} | ${net >= 0 ? '+' : ''}${fmt(net)}`,
+    log(`#${state.bets} ${won ? 'WIN ' : 'LOSS'} roll ${result} | bet ${fmt(r.amount)} | ${net >= 0 ? '+' : ''}${fmt(net)}` +
+        (r.id ? ` | id ${r.id}` : ''),
         won ? 'win' : 'loss');
     return won;
   }
@@ -208,8 +211,6 @@
       const at = Math.max(now, state.nextSlot);
       state.nextSlot = at + gap;
       if (at > now) await sleep(at - now);
-    } else if (isSim()) {
-      await sleep(0); // let the page breathe when simulating with no limit
     }
   }
 
@@ -235,35 +236,36 @@
         continue;
       }
 
-      let r;
       if (isSim()) {
         if (amount > state.simBalance) { stop('not enough simulation balance'); break; }
-        state.simBalance = round8(state.simBalance - amount);
-        r = simRoll(amount);
-        state.simBalance = round8(state.simBalance + r.payout);
-      } else {
-        state.inflight++;
-        try {
-          const t0 = performance.now();
-          r = await realRoll(amount);
-          state.rttSum += performance.now() - t0;
-          state.rttCount++;
-          state.errors = 0;
-        } catch (e) {
-          state.errors++;
-          log('Error: ' + e.message, 'err');
-          if (cfg.maxErrors > 0 && state.errors >= cfg.maxErrors) {
-            state.inflight--;
-            stop(`${cfg.maxErrors} error${cfg.maxErrors > 1 ? 's' : ''} in a row`);
-            break;
-          }
-          await sleep(2000);
-          state.inflight--;
-          continue;
-        } finally {
-          if (r) state.inflight--;
-        }
+        state.simBalance = round8(state.simBalance - amount); // reserve while in flight
       }
+
+      let r = null;
+      state.inflight++;
+      try {
+        const t0 = performance.now();
+        r = isSim() ? await simRoll(amount) : await realRoll(amount);
+        state.rttSum += performance.now() - t0;
+        state.rttCount++;
+        state.errors = 0;
+      } catch (e) {
+        r = null;
+        log('Error: ' + e.message, 'err');
+      }
+      state.inflight--;
+
+      if (!r) {
+        if (isSim()) state.simBalance = round8(state.simBalance + amount); // give the reserve back
+        state.errors++;
+        if (cfg.maxErrors > 0 && state.errors >= cfg.maxErrors) {
+          stop(`${cfg.maxErrors} error${cfg.maxErrors > 1 ? 's' : ''} in a row`);
+          break;
+        }
+        await sleep(2000);
+        continue;
+      }
+      if (isSim()) state.simBalance = round8(state.simBalance + r.payout);
 
       // Always record the result, even if STOP was pressed meanwhile — the bet happened.
       const won = record(r);
@@ -283,7 +285,7 @@
     const problem = validate();
     if (problem) return log(problem, 'err');
 
-    if (!isSim() && (cfg.chance < 0.01 || cfg.chance > 98))
+    if (cfg.chance < 0.01 || cfg.chance > 98)
       log('Note: Stake dice may reject chances outside about 0.01–98%', 'warn');
 
     Object.assign(state, {
@@ -315,8 +317,8 @@
   const FIELDS = [
     ['mode', 'Mode', 'select', ['simulation', 'real']],
     ['simBalance', 'Simulation balance', 'number', null, 'sim'],
-    ['token', 'API token (blank = use login)', 'password', null, 'real'],
-    ['currency', 'Currency (trx, usdt, btc…)', 'text', null, 'real'],
+    ['token', 'API token (blank = use login)', 'password'],
+    ['currency', 'Currency (trx, usdt, btc…)', 'text'],
     ['baseBet', 'Base bet', 'number'],
     ['condition', 'Roll', 'select', ['above', 'below']],
     ['target', 'Target number', 'number'],
@@ -331,8 +333,8 @@
     ['maxBet', 'Max single bet (0 = off)', 'number'],
     ['maxBets', 'Max bets (0 = no limit)', 'number'],
     ['maxSpeed', 'Max speed, bets/s (0 = no limit)', 'number'],
-    ['parallel', 'Bets at once (1 = wait)', 'number', null, 'real'],
-    ['maxErrors', 'Stop after errors in a row (0 = never)', 'number', null, 'real'],
+    ['parallel', 'Bets at once (1 = wait)', 'number'],
+    ['maxErrors', 'Stop after errors in a row (0 = never)', 'number'],
   ];
   const INPUTS = FIELDS.filter((f) => f[2] !== 'info');
 
@@ -447,7 +449,8 @@
       <span>Bets: ${state.bets}</span><span>Streak: ${state.streak}</span>
       <span>Wins: ${state.wins}</span><span>Losses: ${state.losses}</span>
       <span>Wagered: ${fmt(state.wagered)}</span><span>Next bet: ${fmt(state.bet)}</span>
-      <span>Speed: ${speed} bets/s</span><span>${sim ? 'Balance: ' + fmt(state.startedAt ? state.simBalance : cfg.simBalance, 2) : 'Avg reply: ' + ping}</span>
+      <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping}</span>
+      ${sim ? `<span style="grid-column:1/3">Sim balance: ${fmt(state.startedAt ? state.simBalance : cfg.simBalance, 2)}</span>` : ''}
       <span style="grid-column:1/3;color:${state.profit >= 0 ? '#1fff20' : '#ed4163'}">
         Profit: ${state.profit >= 0 ? '+' : ''}${fmt(state.profit)} ${cur}</span>`;
   }
@@ -478,5 +481,5 @@
 
   writeForm();
   render();
-  log(`Ready (${isSim() ? 'simulation' : 'real'} mode). Tip: try your strategy in simulation first.`, 'info');
+  log(`Ready (${isSim() ? 'simulation' : 'real'} mode). Simulation places real 0-value bets.`, 'info');
 })();
