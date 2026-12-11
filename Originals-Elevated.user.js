@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.10.0
-// @description  Dice control panel for Stake Originals. Uses your logged-in Stake session.
+// @version      0.11.0
+// @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
 // @updateURL    https://raw.githubusercontent.com/Acund-git/originals-elevated/main/Originals-Elevated.user.js
@@ -38,6 +38,12 @@
         state { ... on CasinoGameDice { result target condition } }
       }
     }`;
+  const MINES_FIELDS = `id active payoutMultiplier amount payout currency
+    state { ... on CasinoGameMines { mines minesCount rounds { field payoutMultiplier } } }`;
+  const MINES_BET = `mutation MinesBet($amount: Float!, $currency: CurrencyEnum!, $minesCount: Int!, $fields: [Int!]!, $identifier: String!) {
+    minesBet(amount: $amount, currency: $currency, minesCount: $minesCount, fields: $fields, identifier: $identifier) { ${MINES_FIELDS} } }`;
+  const MINES_NEXT = `mutation MinesNext($fields: [Int!]!) { minesNext(fields: $fields) { ${MINES_FIELDS} } }`;
+  const MINES_CASHOUT = `mutation MinesCashout($identifier: String!) { minesCashout(identifier: $identifier) { ${MINES_FIELDS} } }`;
   const BALANCE_QUERY = `query UserBalances { user { id balances { available { amount currency } } } }`;
   const SEED_MUTATION = `mutation RotateSeedPair($seed: String!) { rotateSeedPair(seed: $seed) { __typename } }`;
 
@@ -58,6 +64,8 @@
   const WAGER_CHANCE = 99;  // Acund Wager mode: x1.00 — a win returns the bet, a loss costs it
   const TOP_UP = 10000000;  // simulation top up
   const EXPORT_LIMIT = 100000;
+  const GAMES = [['dice', 'Dice'], ['mines', 'Mines']];
+  const TILES = 25;
 
   // "Acund 1.48x": 3 steps, each a multiple of the current base bet.
   const ACUND_STEPS = [
@@ -113,6 +121,13 @@
     wagerBet: 2000,       // Acund Wager mode: bet at 99% (IDR)
     wagerLimit: 10000,    // switch to recovery when wager loss goes above this (IDR)
     recoveryBase: 400,    // Acund 1.48x base bet during recovery (IDR)
+    game: 'dice',         // 'dice' or 'mines'
+    mMines: 3,            // Mines: number of mines
+    mBaseBet: 0,          // Mines: base bet (IDR)
+    mOnWin: 'reset', mOnWinPct: 0, mOnLoss: 'reset', mOnLossPct: 100,
+    mPick: 'manual',      // 'manual' (your tiles) or 'heatmap' (greenest tiles)
+    mHeatN: 5,            // heatmap: how many tiles
+    mSelected: [6, 8, 12, 16, 18], // manual tiles (0–24)
     stakeName: '',        // Stake Original Strategy: name in the editor
     stakeRules: [NEW_RULE(), Object.assign(NEW_RULE(), { of: 'wins', act: 'resetBet' })],
   };
@@ -124,6 +139,9 @@
   if (!STRATEGIES.some((s) => s[0] === cfg.strategy)) cfg.strategy = 'custom';
   if (!('target' in savedCfg)) cfg.target = cfg.condition === 'above' ? 100 - cfg.chance : cfg.chance;
   if (!Array.isArray(cfg.stakeRules)) cfg.stakeRules = DEFAULTS.stakeRules;
+  if (!Array.isArray(cfg.mSelected)) cfg.mSelected = DEFAULTS.mSelected;
+  if (!GAMES.some((g) => g[0] === cfg.game)) cfg.game = 'dice';
+  cfg.mMines = String(cfg.mMines);
   const saveCfg = () => GM_setValue('cfg', cfg);
 
   let strats = GM_getValue('strats', {}); // saved Stake Original Strategies: { name: { rules } }
@@ -134,19 +152,29 @@
     bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]],
     streak: 0, maxWin: 0, maxLose: 0, peak: 0, trough: 0,
   });
-  const savedSess = GM_getValue('sess', {});
-  let sess = Object.assign(NEW_SESSION(), savedSess);
-  if (!('peak' in savedSess)) {
-    for (const p of sess.pts) { sess.peak = Math.max(sess.peak, p[1]); sess.trough = Math.min(sess.trough, p[1]); }
+  const SESS_KEY = { dice: 'sess', mines: 'sessMines' };
+  function loadSess(game) {
+    const saved = GM_getValue(SESS_KEY[game], {});
+    const x = Object.assign(NEW_SESSION(), saved);
+    if (!('peak' in saved)) for (const p of x.pts) { x.peak = Math.max(x.peak, p[1]); x.trough = Math.min(x.trough, p[1]); }
+    return x;
   }
+  const sessions = { dice: loadSess('dice'), mines: loadSess('mines') }; // each game has its own graph and records
+  let sess = sessions[cfg.game];
   let sessDirty = 0;
-  const saveSess = () => { GM_setValue('sess', sess); sessDirty = 0; };
-  let exportRows = []; // every bet since Reset while the page is open (for Export CSV)
+  const saveSess = () => { GM_setValue(SESS_KEY[cfg.game], sess); sessDirty = 0; };
+  const exportsByGame = { dice: [], mines: [] }; // every bet since Reset while the page is open (for Export CSV)
+  let exportRows = exportsByGame[cfg.game];
+
+  // Mines heatmap: bombs seen on each tile this session (reset by Reset and by a seed change).
+  let heat = GM_getValue('heat', null);
+  if (!Array.isArray(heat) || heat.length !== TILES) heat = new Array(TILES).fill(0);
+  const saveHeat = () => GM_setValue('heat', heat);
 
   const state = {
     running: false, active: 0, inflight: 0, doneResolve: null,
     bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
-    customBet: 0, acund: { step: 0, base: 0 }, lossRun: 0,
+    customBet: 0, mBet: 0, acund: { step: 0, base: 0 }, lossRun: 0, lastPicks: [],
     wager: { recovering: false, loss: 0, acund: { step: 0, base: 0 } },
     stake: null,
     rollsSinceSeed: 0, seedAuto: false, seedPending: false, seedBusy: false,
@@ -156,12 +184,14 @@
   };
 
   const isSim = () => cfg.mode === 'simulation';
+  const isMines = () => cfg.game === 'mines';
+  const minesN = () => Math.max(1, Math.min(24, parseInt(cfg.mMines, 10) || 3));
   const isAcund = () => cfg.strategy === 'acund148';
   const isWager = () => cfg.strategy === 'wager';
   const isStake = () => cfg.strategy === 'stake';
   const isIdr = () => cfg.currency === 'idr';
   const walletName = () => cfg.currency.toUpperCase();
-  const stratLabel = () => (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1];
+  const stratLabel = () => (isMines() ? `Mines (${cfg.mPick})` : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
 
   /* ------------------------------------------------------------------ *
    * 3. HELPERS
@@ -192,6 +222,9 @@
   const chanceFromTarget = (cond, t) => round4(cond === 'above' ? 100 - t : t);
   const targetFromChance = (cond, c) => round4(cond === 'above' ? 100 - c : c);
   const multiplierFor = (chance) => Math.floor((99 / chance) * 1e4) / 1e4; // 1% house edge
+  const combos = (n, k) => { let r = 1; for (let i = 0; i < k; i++) r = (r * (n - i)) / (i + 1); return r; };
+  const minesChance = (m, k) => combos(TILES - m, k) / combos(TILES, k);            // all k tiles safe
+  const minesMult = (m, k) => Math.floor((0.99 / minesChance(m, k)) * 1e4) / 1e4;
 
   function toWallet(idrAmount, rate) {
     if (isIdr()) return round2(idrAmount);
@@ -299,6 +332,7 @@
       await gql({ query: SEED_MUTATION, variables: { seed: randomSeed() } });
       log(state.seedAuto ? 'Seed changed (auto)' : 'Seed changed', 'info');
       state.rollsSinceSeed = 0;
+      heat = new Array(TILES).fill(0); saveHeat(); state.lastPicks = []; renderGrid(); // new seed: start the heatmap again
     } catch (e) {
       log('Seed change failed: ' + e.message, 'err');
     }
@@ -321,9 +355,44 @@
     return d;
   }
 
+  // One Mines game: play the chosen tiles and cash out (or hit a bomb).
+  async function minesCall(query, variables, key) {
+    const data = await gql({ query, variables });
+    return data && data[key];
+  }
+
+  async function placeMines(bet) {
+    const wallet = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
+    if (!isSim() && bet.amount > 0 && wallet <= 0) throw new Error('Bet too small after conversion');
+    const vars = { amount: wallet, currency: cfg.currency, minesCount: bet.mines, fields: bet.fields, identifier: rid() };
+    let g;
+    try {
+      g = await minesCall(MINES_BET, vars, 'minesBet');
+    } catch (e) {
+      if (!/active|existing|already|progress/i.test(e.message)) throw e;
+      try { await minesCall(MINES_CASHOUT, { identifier: rid() }, 'minesCashout'); } catch (e2) { /* nothing to finish */ }
+      g = await minesCall(MINES_BET, vars, 'minesBet');
+    }
+    // If Stake left the game open, reveal the tiles one by one, then cash out.
+    if (g && g.active) {
+      for (const f of bet.fields) {
+        g = await minesCall(MINES_NEXT, { fields: [f] }, 'minesNext');
+        if (!g || !g.active) break;
+      }
+      if (g && g.active) g = await minesCall(MINES_CASHOUT, { identifier: rid() }, 'minesCashout');
+    }
+    if (!g) throw new Error('Unexpected response');
+    const mines = (g.state && Array.isArray(g.state.mines)) ? g.state.mines : [];
+    const hits = bet.fields.filter((f) => mines.includes(f));
+    const won = mines.length ? hits.length === 0 : g.payoutMultiplier > 0;
+    const mult = won ? (g.payoutMultiplier > 0 ? g.payoutMultiplier : bet.mult) : 0;
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, mines, hits };
+  }
+
   // One bet. Amounts are IDR. Simulation places a REAL 0-value bet (real result)
   // and applies your simulated IDR amount to the simulation balance.
   async function placeBet(bet) {
+    if (bet.game === 'mines') return placeMines(bet);
     const wallet = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
     if (!isSim() && bet.amount > 0 && wallet <= 0) throw new Error('Bet too small after conversion');
 
@@ -355,11 +424,12 @@
   function acundAdvance(a, won, resetBase) {
     if (won) {
       a.step++;
-      if (a.step >= ACUND_STEPS.length) { a.step = 0; a.base = resetBase; }
+      if (a.step >= ACUND_STEPS.length) { a.step = 0; a.base = resetBase; return true; } // full cycle won
     } else {
       a.base = round2(a.base * 2);
       a.step = 0;
     }
+    return false;
   }
 
   // Acund: after 5 losses in a row, switch over ⇄ under (same payouts). Count restarts after a switch.
@@ -376,7 +446,24 @@
     }
   }
 
+  // Mines: which tiles to play this game.
+  function minesPicks() {
+    const maxK = TILES - minesN();
+    if (cfg.mPick === 'heatmap') {
+      const n = clamp(Math.floor(cfg.mHeatN) || 1, 1, maxK);
+      const order = heat.map((c, i) => [c, Math.random(), i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      return order.slice(0, n).map((x) => x[2]).sort((a, b) => a - b);
+    }
+    return cfg.mSelected.filter((i) => i >= 0 && i < TILES).slice(0, maxK);
+  }
+
   function planNext() {
+    if (isMines()) {
+      if (!state.lastPicks.length) state.lastPicks = cfg.mPick === 'heatmap' ? previewPicks() : minesPicks();
+      const fields = state.lastPicks;
+      return { game: 'mines', amount: round2(state.mBet), fields, mines: minesN(),
+        mult: fields.length ? minesMult(minesN(), fields.length) : 0, cond: `${minesN()} mines`, target: fields.map((f) => f + 1).join(' ') };
+    }
     if (isWager()) {
       const w = state.wager;
       if (w.recovering) return Object.assign(acundBet(w.acund), { phase: 'recovery' });
@@ -388,25 +475,40 @@
   }
 
   function afterResult(r, bet) {
+    if (bet.game === 'mines') {
+      if (r.mines.length === bet.mines) { r.mines.forEach((f) => { if (f >= 0 && f < TILES) heat[f]++; }); saveHeat(); }
+      state.lastPicks = []; // re-pick next game (heatmap may have changed)
+      const mode = r.won ? cfg.mOnWin : cfg.mOnLoss;
+      const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
+      state.mBet = mode === 'increase' ? round2(state.mBet * (1 + pct / 100)) : cfg.mBaseBet;
+      renderGrid(r.won ? [] : r.hits, bet.fields);
+      return;
+    }
     if (isWager()) {
       const w = state.wager;
       const net = round2(r.payout - r.amount);
       if (bet.phase === 'wager') {
         w.loss = round2(Math.max(0, w.loss - net));
         if (!w.recovering && w.loss > cfg.wagerLimit) {
-          w.recovering = true;
+          w.recovering = true; w.bonus = false; w.gain = 0;
           w.acund = { step: 0, base: cfg.recoveryBase };
           state.lossRun = 0;
           log(`Entering recovery mode (lost ${idr(w.loss)})`, 'warn');
         }
       } else if (bet.phase === 'recovery') {
         w.loss = round2(w.loss - net);
-        acundAdvance(w.acund, r.won, cfg.recoveryBase);
+        w.gain = round2((w.gain || 0) + net);
+        const cycleDone = acundAdvance(w.acund, r.won, cfg.recoveryBase);
         trackFlip(r.won);
-        if (w.recovering && w.loss <= 0) {
-          w.recovering = false;
-          w.loss = 0;
-          log('Recovered, back to wager mode', 'info');
+        if (w.recovering && !w.bonus && w.loss <= 0) {
+          // Loss won back: now play one more full Acund cycle from the recovery base.
+          w.bonus = true;
+          w.acund = { step: 0, base: cfg.recoveryBase };
+          log('Loss recovered: playing +1 cycle', 'info');
+        } else if (w.recovering && w.bonus && cycleDone && w.loss <= 0) {
+          w.recovering = false; w.bonus = false;
+          log(`Recovered +1 cycle (recovery ${signed(idr(w.gain), w.gain)}), back to wager mode`, 'info');
+          w.loss = 0; w.gain = 0;
           ensureWorkers(); // back to Max speed
         }
       }
@@ -483,6 +585,8 @@
 
   function restartProgression() {
     state.customBet = cfg.baseBet;
+    state.mBet = cfg.mBaseBet;
+    state.lastPicks = [];
     state.acund = { step: 0, base: cfg.baseBet };
     state.wager = { recovering: false, loss: 0, acund: { step: 0, base: cfg.recoveryBase } };
     state.stake = newStakeState();
@@ -491,6 +595,7 @@
 
   const canMax = () => cfg.strategy === 'custom' && cfg.onWin === 'reset' && cfg.onLoss === 'reset';
   function workerCount() {
+    if (isMines()) return 1; // one Mines game at a time
     if (isWager()) return state.wager.recovering ? 1 : MAX_PARALLEL; // wager: always Max, recovery: Normal
     return cfg.speed === 'max' && canMax() ? MAX_PARALLEL : 1;
   }
@@ -500,6 +605,13 @@
    * ------------------------------------------------------------------ */
 
   function validate() {
+    if (isMines()) {
+      if (!minesPicks().length) return 'Choose at least one tile';
+      if (cfg.mBaseBet < 0) return 'Base bet cannot be negative';
+      if (isSim()) { if (!state.running && cfg.mBaseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance'; }
+      else if (cfg.mBaseBet > 0 && !(cfg.stopLoss > 0)) return 'Set a stop-loss before betting real money';
+      return '';
+    }
     if (cfg.baseBet < 0) return 'Base bet cannot be negative';
     if (isWager()) {
       if (cfg.wagerBet < 0 || cfg.recoveryBase < 0) return 'Bets cannot be negative';
@@ -658,7 +770,7 @@
       if (!isSim() && !(state.rateRun > 0)) return log(`No ${walletName()} rate from CoinGecko yet: try again`, 'err');
     }
     if (!isSim()) await refreshBalance();
-    if (cfg.strategy === 'custom' && cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
+    if (!isMines() && cfg.strategy === 'custom' && cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
 
     Object.assign(state, {
       running: true, inflight: 0, bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
@@ -667,7 +779,8 @@
     restartProgression();
     keepAwake(true);
 
-    const what = isWager() ? `Acund Wager mode (${idr(cfg.wagerBet)} at 99%)`
+    const what = isMines() ? `Mines, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles` : `${minesPicks().length} tiles`}`
+      : isWager() ? `Acund Wager mode (${idr(cfg.wagerBet)} at 99%)`
       : isAcund() ? 'Acund 1.48x'
       : isStake() ? `Stake strategy${cfg.stakeName ? ' "' + cfg.stakeName + '"' : ''} (${cfg.stakeRules.length} rules)`
       : `${cfg.condition} ${num(cfg.target, 4)} (${num(cfg.chance, 4)}%, ${xMult(multiplierFor(cfg.chance))})`;
@@ -696,31 +809,40 @@
     ['simBalance', 'Set sim balance (IDR)', 'number', null, { mode: 'sim' }],
     ['currency', 'Wallet', 'select', WALLETS],
     ['rateInfo', 'Rate', 'info', null, { wallet: 'crypto' }],
-    ['strategy', 'Strategy', 'select', STRATEGIES],
-    ['baseBet', 'Base bet (IDR)', 'number', null, { strat: 'custom acund stake' }],
-    ['wagerBet', 'Wager bet (IDR)', 'number', null, { strat: 'wager' }],
-    ['wagerLimit', 'Recovery after loss above (IDR)', 'number', null, { strat: 'wager' }],
-    ['recoveryBase', 'Recovery base bet (IDR)', 'number', null, { strat: 'wager' }],
+    ['mMines', 'Mines', 'select', Array.from({ length: 24 }, (_, i) => String(i + 1)), { game: 'mines' }],
+    ['mBaseBet', 'Base bet (IDR)', 'number', null, { game: 'mines' }],
+    ['mOnWin', 'On win', 'select', ['reset', 'increase'], { game: 'mines' }],
+    ['mOnWinPct', '↳ increase by %', 'number', null, { game: 'mines' }],
+    ['mOnLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'mines' }],
+    ['mOnLossPct', '↳ increase by %', 'number', null, { game: 'mines' }],
+    ['mPick', 'Tile pick', 'select', [['manual', 'Manual'], ['heatmap', 'Heatmap']], { game: 'mines' }],
+    ['mHeatN', 'Heatmap tiles', 'number', null, { game: 'mines', pick: 'heatmap' }],
+    ['minesgrid', '', 'minesgrid', null, { game: 'mines' }],
+    ['strategy', 'Strategy', 'select', STRATEGIES, { game: 'dice' }],
+    ['baseBet', 'Base bet (IDR)', 'number', null, { game: 'dice', strat: 'custom acund stake' }],
+    ['wagerBet', 'Wager bet (IDR)', 'number', null, { game: 'dice', strat: 'wager' }],
+    ['wagerLimit', 'Recovery after loss above (IDR)', 'number', null, { game: 'dice', strat: 'wager' }],
+    ['recoveryBase', 'Recovery base bet (IDR)', 'number', null, { game: 'dice', strat: 'wager' }],
     ['baseCoin', '↳ converted', 'info', null, { wallet: 'crypto' }],
-    ['condition', 'Roll', 'select', ['above', 'below']],
-    ['target', 'Target number', 'number', null, { strat: 'custom stake' }],
-    ['chance', 'Win chance %', 'number', null, { strat: 'custom stake' }],
-    ['multiplier', 'Payout', 'info', null, { strat: 'custom stake' }],
-    ['onWin', 'On win', 'select', ['reset', 'increase'], { strat: 'custom' }],
-    ['onWinPct', '↳ increase by %', 'number', null, { strat: 'custom' }],
-    ['onLoss', 'On loss', 'select', ['reset', 'increase'], { strat: 'custom' }],
-    ['onLossPct', '↳ increase by %', 'number', null, { strat: 'custom' }],
-    ['builder', '', 'builder', null, { strat: 'stake' }],
+    ['condition', 'Roll', 'select', ['above', 'below'], { game: 'dice' }],
+    ['target', 'Target number', 'number', null, { game: 'dice', strat: 'custom stake' }],
+    ['chance', 'Win chance %', 'number', null, { game: 'dice', strat: 'custom stake' }],
+    ['multiplier', 'Payout', 'info', null, { game: 'dice', strat: 'custom stake' }],
+    ['onWin', 'On win', 'select', ['reset', 'increase'], { game: 'dice', strat: 'custom' }],
+    ['onWinPct', '↳ increase by %', 'number', null, { game: 'dice', strat: 'custom' }],
+    ['onLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'dice', strat: 'custom' }],
+    ['onLossPct', '↳ increase by %', 'number', null, { game: 'dice', strat: 'custom' }],
+    ['builder', '', 'builder', null, { game: 'dice', strat: 'stake' }],
     ['stopProfit', 'Stop at profit (IDR, 0 = off)', 'number'],
     ['stopLoss', 'Stop-loss (IDR)', 'number'],
     ['trailingStop', 'Trailing stop (IDR, 0 = off)', 'number'],
     ['maxBet', 'Max single bet (IDR, 0 = off)', 'number'],
     ['maxBets', 'Max roll number (0 = no limit)', 'number'],
-    ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { strat: 'custom' }],
+    ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { game: 'dice', strat: 'custom' }],
     ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number'],
   ];
-  const INPUTS = FIELDS.filter((f) => f[2] !== 'info' && f[2] !== 'builder');
-  const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance']; // everything else can change live
+  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid'].includes(f[2]));
+  const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
 
   GM_addStyle(`
     #dab-panel{position:fixed;right:10px;bottom:10px;z-index:2147483647;width:min(330px,94vw);
@@ -810,6 +932,22 @@
     #dab-logbox .win{color:#1fff20} #dab-logbox .loss{color:#ed4163}
     #dab-logbox .err{color:#ff9f43} #dab-logbox .warn{color:#feca57} #dab-logbox .info{color:#54a0ff}
     #dab-logbox td.msg{white-space:normal}
+    .dab-tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:0 0 8px}
+    .dab-tabs button{padding:6px;border-radius:6px;background:#0f212e;border:1px solid #2f4553;color:#b1bad3;font-size:12px;cursor:pointer}
+    .dab-tabs button.on{background:#213743;color:#fff;border-color:#54a0ff}
+    .dab-tabs button:disabled{opacity:.6;cursor:default}
+    .dab-minesbox{display:block;margin:6px 0}
+    .dab-mhead{display:flex;justify-content:space-between;color:#b1bad3;font-size:11px;margin-bottom:4px}
+    #dab-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
+    .dab-tile2{aspect-ratio:1;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;
+      font-size:13px;color:#05080a;cursor:pointer;border:2px solid transparent;user-select:none;transition:background .2s}
+    .dab-tile2.sel{border-color:#b56cff;box-shadow:0 0 0 2px #b56cff}
+    .dab-tile2.hit{background:#ed4163 !important;color:#fff;animation:dabflash .7s ease-out}
+    .dab-tile2.locked{cursor:default}
+    @keyframes dabflash{0%{transform:scale(1.12)}100%{transform:scale(1)}}
+    .dab-mpay{display:flex;justify-content:space-between;background:#0f212e;border-radius:6px;padding:5px 8px;margin-top:6px}
+    #dab-msel{color:#b56cff}
+    #dab-mpayout{color:#fff;font-weight:700}
     .dab-mode{font-size:10px;padding:1px 6px;border-radius:8px;margin-left:6px;background:#54a0ff;color:#05080a}
     .dab-mode.real{background:#ed4163;color:#fff}
   `);
@@ -820,7 +958,14 @@
   };
 
   function fieldHtml([key, label, type, opts, show]) {
-    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}"`;
+    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}" data-game="${(show && show.game) || ''}" data-pick="${(show && show.pick) || ''}"`;
+    if (type === 'minesgrid') {
+      return `<div class="dab-row dab-minesbox" ${attrs}>
+        <div class="dab-mhead"><span id="dab-mhint">Tap tiles to choose</span><span id="dab-mgames"></span></div>
+        <div id="dab-grid">${Array.from({ length: TILES }, (_, i) => `<div class="dab-tile2" data-t="${i}"></div>`).join('')}</div>
+        <div class="dab-mpay"><span id="dab-msel"></span><span id="dab-mpayout"></span></div>
+      </div>`;
+    }
     if (type === 'builder') {
       return `<div class="dab-row dab-builder" ${attrs}>
         <div class="dab-bhead"><span>Saved</span><select id="dab-saved"></select></div>
@@ -859,6 +1004,7 @@
     <div class="dab-body">
       <div id="dab-balbox"><div id="dab-balrow"><span>Balance</span><span id="dab-bal">…</span></div>
         <div id="dab-simrow"><span id="dab-simbal"></span><button id="dab-topup">+ Top up 10.000.000</button></div></div>
+      <div class="dab-tabs" id="dab-tabs">${GAMES.map(([g, l]) => `<button data-game="${g}">${l}</button>`).join('')}</div>
       ${FIELDS.map(fieldHtml).join('')}
       <div id="dab-btns"><button id="dab-btn">START</button><button id="dab-seed">↻ Change seed</button></div>
       <div id="dab-graphhead"><span>Profit (since reset)</span>
@@ -936,7 +1082,7 @@
     if (!isIdr()) {
       const coin = walletName();
       $('rateInfo').textContent = state.rate > 0 ? `1 ${coin} = ${idr(state.rate)} (CoinGecko)` : 'loading…';
-      const base = parseFloat($($('strategy').value === 'wager' ? 'wagerBet' : 'baseBet').value) || 0;
+      const base = parseFloat($(isMines() ? 'mBaseBet' : $('strategy').value === 'wager' ? 'wagerBet' : 'baseBet').value) || 0;
       $('baseCoin').textContent = state.rate > 0 ? `≈ ${num(round8(base / state.rate), 8)} ${coin}` : '–';
     }
     updateBalanceBox();
@@ -959,10 +1105,13 @@
     const sv = $('strategy').value;
     const strat = sv === 'acund148' ? 'acund' : sv;
     const wallet = $('currency').value === 'idr' ? 'idr' : 'crypto';
+    const game = cfg.game, pick = $('mPick').value;
     panel.querySelectorAll('.dab-row').forEach((row) => {
-      const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet;
-      row.style.display = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) ? '' : 'none';
+      const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet, g = row.dataset.game, pk = row.dataset.pick;
+      row.style.display = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) &&
+        (!g || g === game) && (!pk || pk === pick) ? '' : 'none';
     });
+    $('tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.game === game));
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
     tag.classList.toggle('real', mode === 'real');
@@ -985,6 +1134,7 @@
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
     for (const [key, , type] of INPUTS) setDisabled(key, type, state.running && LOCKED_WHILE_RUNNING.includes(key));
+    $('tabs').querySelectorAll('button').forEach((b) => { b.disabled = state.running; });
 
     const secs = state.startedAt ? (performance.now() - state.startedAt) / 1000 : 0;
     const speed = secs > 0 ? num(state.bets / secs, 1) : '0';
@@ -993,13 +1143,16 @@
     let next = '–';
     if (state.startedAt && state.stake) {
       const b = planNext();
-      next = `${idr(b.amount)} @${xMult(b.mult)} ${b.cond === 'above' ? 'over' : 'under'}` +
-        (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
+      next = b.game === 'mines'
+        ? `${idr(b.amount)}, ${b.fields.length} tiles @${xMult(b.mult)}`
+        : `${idr(b.amount)} @${xMult(b.mult)} ${b.cond === 'above' ? 'over' : 'under'}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
     }
     let status = '';
-    if (isWager()) {
+    if (!isMines() && isWager()) {
       const w = state.wager;
-      status = w.recovering
+      status = w.recovering && w.bonus && w.loss <= 0
+        ? `<span class="full" style="color:#feca57">Status: Recovery, playing +1 cycle (step ${w.acund.step + 1})</span>`
+        : w.recovering
         ? `<span class="full" style="color:#feca57">Status: Recovery, ${idr(Math.max(0, w.loss))} left to recover</span>`
         : `<span class="full" style="color:#54a0ff">Status: Wager (loss ${idr(w.loss)} / ${idr(cfg.wagerLimit)})</span>`;
     }
@@ -1038,9 +1191,10 @@
 
   function logBet(r, net) {
     const cls = r.won ? 'win' : 'loss';
+    const pay = r.hits && !r.won ? '💣' + (r.hits.length > 1 ? '×' + r.hits.length : '') : xMult(r.mult);
     const tr = document.createElement('tr');
     tr.innerHTML = `<td class="c-n">${num(sess.bets, 0)}</td><td class="c-t">${clock()}</td><td class="c-b">${num(r.amount)}</td>` +
-      `<td class="c-p ${cls}">${xMult(r.mult)}</td><td class="c-r ${cls}">${signed(num(net), net)}</td>`;
+      `<td class="c-p ${cls}">${pay}</td><td class="c-r ${cls}">${signed(num(net), net)}</td>`;
     addRow(tr);
   }
 
@@ -1230,6 +1384,46 @@
   $('saved').addEventListener('change', (e) => { e.stopPropagation(); if (e.target.value) { loadStrategy(e.target.value); renderSaved(); } });
   $('sname').addEventListener('change', (e) => { e.stopPropagation(); cfg.stakeName = e.target.value.trim(); saveCfg(); });
 
+  /* ---------- Mines grid: bomb counts as a heatmap, chosen tiles outlined ---------- */
+
+  const HEAT_STOPS = [[0, [237, 65, 99]], [0.35, [245, 166, 35]], [0.7, [155, 225, 93]], [1, [14, 138, 62]]];
+  function heatColor(t) {
+    for (let i = 1; i < HEAT_STOPS.length; i++) {
+      if (t <= HEAT_STOPS[i][0]) {
+        const [a, ca] = HEAT_STOPS[i - 1], [b, cb] = HEAT_STOPS[i], k = (t - a) / (b - a);
+        return `rgb(${ca.map((c, j) => Math.round(c + (cb[j] - c) * k)).join(',')})`;
+      }
+    }
+    return 'rgb(14,138,62)';
+  }
+
+  let previewCache = null;
+  function previewPicks() { // heatmap picks shown between games (stable until the heatmap changes)
+    const key = heat.join(',') + '|' + cfg.mHeatN + '|' + cfg.mMines;
+    if (!previewCache || previewCache.key !== key) previewCache = { key, picks: minesPicks() };
+    return previewCache.picks;
+  }
+
+  function renderGrid(hits = [], played = null) {
+    const mn = Math.min(...heat), mx = Math.max(...heat);
+    const picks = played || (cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
+    $('grid').querySelectorAll('.dab-tile2').forEach((el) => {
+      const i = +el.dataset.t;
+      const t = mx > mn ? 1 - (heat[i] - mn) / (mx - mn) : 0.62; // all equal: neutral light green
+      el.style.background = heatColor(t);
+      el.style.color = t > 0.8 ? '#eafff0' : '#05080a';
+      el.textContent = heat[i];
+      el.classList.toggle('sel', picks.includes(i));
+      el.classList.toggle('locked', cfg.mPick === 'heatmap');
+      if (hits.includes(i)) { el.classList.remove('hit'); void el.offsetWidth; el.classList.add('hit'); setTimeout(() => el.classList.remove('hit'), 900); }
+    });
+    const k = picks.length, m = minesN();
+    $('mgames').textContent = `${num(Math.round(heat.reduce((a, b) => a + b, 0) / m), 0)} games counted`;
+    $('mhint').textContent = cfg.mPick === 'heatmap' ? `Heatmap picks the ${k} greenest tiles` : 'Tap tiles to choose';
+    $('msel').textContent = k ? `${k} tiles chosen` : 'No tiles chosen';
+    $('mpayout').textContent = k && k <= TILES - m ? `${xMult(minesMult(m, k))} · ${num(minesChance(m, k) * 100, 1)}% chance` : '–';
+  }
+
   /* ---------- PnL graph (green above 0, red below) ---------- */
 
   let graphHover = null, lastGraphDraw = 0, graphTimer = null;
@@ -1312,6 +1506,43 @@
     else changeSeed();
   });
 
+  $('grid').addEventListener('click', (e) => {
+    const el = e.target.closest('.dab-tile2');
+    if (!el || cfg.mPick !== 'manual') return;
+    const i = +el.dataset.t;
+    const set = new Set(cfg.mSelected);
+    if (set.has(i)) set.delete(i);
+    else if (set.size < TILES - minesN()) set.add(i);
+    cfg.mSelected = [...set].sort((a, b) => a - b);
+    saveCfg();
+    state.lastPicks = [];
+    renderGrid();
+  });
+
+  function switchGame(game, why) {
+    if (state.running || game === cfg.game) return;
+    saveSess();
+    cfg.game = game;
+    saveCfg();
+    sess = sessions[game];
+    exportRows = exportsByGame[game];
+    updateVisibility();
+    updateConversions();
+    renderGrid();
+    render();
+    if (why) log(`Switched to ${game === 'mines' ? 'Mines' : 'Dice'} (${why})`, 'info');
+  }
+  $('tabs').addEventListener('click', (e) => { const g = e.target.dataset && e.target.dataset.game; if (g) switchGame(g); });
+
+  // Follow the Stake page: open Mines → Mines tab, open Dice → Dice tab.
+  let lastPath = '';
+  setInterval(() => {
+    if (location.pathname === lastPath) return;
+    lastPath = location.pathname;
+    if (/\/mines(\/|$)/.test(lastPath)) switchGame('mines', 'Mines page');
+    else if (/\/dice(\/|$)/.test(lastPath)) switchGame('dice', 'Dice page');
+  }, 1000);
+
   $('topup').addEventListener('click', () => {
     cfg.simBalance = round2((state.running && isSim() ? state.simBalance : cfg.simBalance) + TOP_UP);
     if (state.running && isSim()) state.simBalance = round2(state.simBalance + TOP_UP);
@@ -1336,6 +1567,8 @@
     readForm();
     saveCfg();
     updateVisibility();
+    if (/^dab-m(Pick|HeatN|Mines)/.test(id)) { state.lastPicks = []; renderGrid(); }
+    if (id === 'dab-mBaseBet' && state.running && isMines()) state.mBet = cfg.mBaseBet;
 
     if (cfg.currency !== prev.currency) { state.balance = null; refreshRate(); refreshBalance(); }
 
@@ -1359,7 +1592,9 @@
 
   $('reset').addEventListener('click', () => {
     sess = NEW_SESSION();
-    exportRows = [];
+    sessions[cfg.game] = sess;
+    exportsByGame[cfg.game] = exportRows = [];
+    if (isMines()) { heat = new Array(TILES).fill(0); saveHeat(); state.lastPicks = []; renderGrid(); }
     saveSess();
     graphHover = null;
     log('Graph, records and stats reset', 'info');
@@ -1377,7 +1612,7 @@
     if (exportRows.length < sess.bets) lines.push(`note,"Only bets since the page was last opened are listed (${exportRows.length} of ${sess.bets})"`);
     const d = new Date(), pad = (n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}`;
-    download(`Originals Elevated session ${stamp}.csv`, lines.join('\n'), 'text/csv');
+    download(`Originals Elevated ${isMines() ? 'Mines' : 'Dice'} session ${stamp}.csv`, lines.join('\n'), 'text/csv');
     log(`Exported ${num(exportRows.length, 0)} bets`, 'info');
   });
 
@@ -1448,6 +1683,7 @@
 
   state.stake = newStakeState();
   writeForm();
+  renderGrid();
   render();
   log(`Ready (${isSim() ? 'simulation' : 'real'} mode). Amounts are in IDR.`, 'info');
   refreshBalance();
