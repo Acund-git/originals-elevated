@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.11.0
+// @version      0.12.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -166,10 +166,11 @@
   const exportsByGame = { dice: [], mines: [] }; // every bet since Reset while the page is open (for Export CSV)
   let exportRows = exportsByGame[cfg.game];
 
-  // Mines heatmap: bombs seen on each tile this session (reset by Reset and by a seed change).
-  let heat = GM_getValue('heat', null);
-  if (!Array.isArray(heat) || heat.length !== TILES) heat = new Array(TILES).fill(0);
-  const saveHeat = () => GM_setValue('heat', heat);
+  // Mines heatmap: games since each tile's last bomb (reset by Reset and by a seed change).
+  const NEW_HEAT = () => ({ since: new Array(TILES).fill(0), bombed: new Array(TILES).fill(false), games: 0 });
+  let heat = GM_getValue('heat2', null);
+  if (!heat || !Array.isArray(heat.since) || heat.since.length !== TILES) heat = NEW_HEAT();
+  const saveHeat = () => GM_setValue('heat2', heat);
 
   const state = {
     running: false, active: 0, inflight: 0, doneResolve: null,
@@ -332,7 +333,7 @@
       await gql({ query: SEED_MUTATION, variables: { seed: randomSeed() } });
       log(state.seedAuto ? 'Seed changed (auto)' : 'Seed changed', 'info');
       state.rollsSinceSeed = 0;
-      heat = new Array(TILES).fill(0); saveHeat(); state.lastPicks = []; renderGrid(); // new seed: start the heatmap again
+      heat = NEW_HEAT(); saveHeat(); state.lastPicks = []; renderGrid(); // new seed: start the heatmap again
     } catch (e) {
       log('Seed change failed: ' + e.message, 'err');
     }
@@ -451,7 +452,8 @@
     const maxK = TILES - minesN();
     if (cfg.mPick === 'heatmap') {
       const n = clamp(Math.floor(cfg.mHeatN) || 1, 1, maxK);
-      const order = heat.map((c, i) => [c, Math.random(), i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      // longest without a bomb first; ties at random
+      const order = heat.since.map((c, i) => [c, Math.random(), i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
       return order.slice(0, n).map((x) => x[2]).sort((a, b) => a - b);
     }
     return cfg.mSelected.filter((i) => i >= 0 && i < TILES).slice(0, maxK);
@@ -476,7 +478,13 @@
 
   function afterResult(r, bet) {
     if (bet.game === 'mines') {
-      if (r.mines.length === bet.mines) { r.mines.forEach((f) => { if (f >= 0 && f < TILES) heat[f]++; }); saveHeat(); }
+      if (r.mines.length === bet.mines) { // bombed tile → 0, every other tile +1
+        for (let i = 0; i < TILES; i++) {
+          if (r.mines.includes(i)) { heat.since[i] = 0; heat.bombed[i] = true; } else heat.since[i]++;
+        }
+        heat.games++;
+        saveHeat();
+      }
       state.lastPicks = []; // re-pick next game (heatmap may have changed)
       const mode = r.won ? cfg.mOnWin : cfg.mOnLoss;
       const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
@@ -1386,40 +1394,37 @@
 
   /* ---------- Mines grid: bomb counts as a heatmap, chosen tiles outlined ---------- */
 
-  const HEAT_STOPS = [[0, [237, 65, 99]], [0.35, [245, 166, 35]], [0.7, [155, 225, 93]], [1, [14, 138, 62]]];
-  function heatColor(t) {
-    for (let i = 1; i < HEAT_STOPS.length; i++) {
-      if (t <= HEAT_STOPS[i][0]) {
-        const [a, ca] = HEAT_STOPS[i - 1], [b, cb] = HEAT_STOPS[i], k = (t - a) / (b - a);
-        return `rgb(${ca.map((c, j) => Math.round(c + (cb[j] - c) * k)).join(',')})`;
-      }
-    }
-    return 'rgb(14,138,62)';
+  // Games since last bomb: 0 red · 1–5 orange · 6–10 light green · more than 10 (or never bombed) dark green
+  function heatStyle(i) {
+    const n = heat.since[i];
+    if (!heat.bombed[i] || n > 10) return ['#0e8a3e', '#eafff0'];
+    if (n === 0) return ['#ed4163', '#ffffff'];
+    if (n <= 5) return ['#f5a623', '#05080a'];
+    return ['#9be15d', '#05080a'];
   }
 
   let previewCache = null;
   function previewPicks() { // heatmap picks shown between games (stable until the heatmap changes)
-    const key = heat.join(',') + '|' + cfg.mHeatN + '|' + cfg.mMines;
+    const key = heat.since.join(',') + '|' + cfg.mHeatN + '|' + cfg.mMines;
     if (!previewCache || previewCache.key !== key) previewCache = { key, picks: minesPicks() };
     return previewCache.picks;
   }
 
   function renderGrid(hits = [], played = null) {
-    const mn = Math.min(...heat), mx = Math.max(...heat);
     const picks = played || (cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
     $('grid').querySelectorAll('.dab-tile2').forEach((el) => {
       const i = +el.dataset.t;
-      const t = mx > mn ? 1 - (heat[i] - mn) / (mx - mn) : 0.62; // all equal: neutral light green
-      el.style.background = heatColor(t);
-      el.style.color = t > 0.8 ? '#eafff0' : '#05080a';
-      el.textContent = heat[i];
+      const [bg, fg] = heatStyle(i);
+      el.style.background = bg;
+      el.style.color = fg;
+      el.textContent = heat.since[i];
       el.classList.toggle('sel', picks.includes(i));
       el.classList.toggle('locked', cfg.mPick === 'heatmap');
       if (hits.includes(i)) { el.classList.remove('hit'); void el.offsetWidth; el.classList.add('hit'); setTimeout(() => el.classList.remove('hit'), 900); }
     });
     const k = picks.length, m = minesN();
-    $('mgames').textContent = `${num(Math.round(heat.reduce((a, b) => a + b, 0) / m), 0)} games counted`;
-    $('mhint').textContent = cfg.mPick === 'heatmap' ? `Heatmap picks the ${k} greenest tiles` : 'Tap tiles to choose';
+    $('mgames').textContent = `${num(heat.games, 0)} games`;
+    $('mhint').textContent = cfg.mPick === 'heatmap' ? `Picks ${k} longest without bomb` : 'Tap tiles to choose';
     $('msel').textContent = k ? `${k} tiles chosen` : 'No tiles chosen';
     $('mpayout').textContent = k && k <= TILES - m ? `${xMult(minesMult(m, k))} · ${num(minesChance(m, k) * 100, 1)}% chance` : '–';
   }
@@ -1594,7 +1599,7 @@
     sess = NEW_SESSION();
     sessions[cfg.game] = sess;
     exportsByGame[cfg.game] = exportRows = [];
-    if (isMines()) { heat = new Array(TILES).fill(0); saveHeat(); state.lastPicks = []; renderGrid(); }
+    if (isMines()) { heat = NEW_HEAT(); saveHeat(); state.lastPicks = []; renderGrid(); }
     saveSess();
     graphHover = null;
     log('Graph, records and stats reset', 'info');
