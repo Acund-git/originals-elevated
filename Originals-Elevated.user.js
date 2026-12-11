@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.6.0
+// @version      0.7.0
 // @description  Dice control panel for Stake Originals. Your token never leaves Stake.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -88,6 +88,12 @@
     stakeRate: 0,                 // IDR per coin, from Stake
     rate: 0,                      // rate used for the current run
   };
+
+  // Session = what the graph and stats show. Keeps adding across runs (and reloads) until Reset.
+  const NEW_SESSION = () => ({ bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]] });
+  let sess = Object.assign(NEW_SESSION(), GM_getValue('sess', {}));
+  let sessDirty = 0;
+  const saveSess = () => { GM_setValue('sess', sess); sessDirty = 0; };
 
   const isSim = () => cfg.mode === 'simulation';
   const isAcund = () => cfg.strategy === 'acund148';
@@ -280,6 +286,16 @@
     state.wagered = round2(state.wagered + r.amount);
     state.profit = round2(state.profit + net);
 
+    // Session (graph + stats)
+    sess.bets++;
+    sess.wagered = round2(sess.wagered + r.amount);
+    sess.profit = round2(sess.profit + net);
+    if (r.won) sess.wins++; else sess.losses++;
+    sess.pts.push([sess.bets, sess.profit]);
+    if (sess.pts.length > 4000) // keep the graph light: thin out old points, keep the last one
+      sess.pts = sess.pts.filter((pt, i, a) => i % 2 === 0 || i === a.length - 1);
+    if (++sessDirty >= 25) saveSess();
+
     if (r.won) { state.wins++; state.streak = state.streak > 0 ? state.streak + 1 : 1; }
     else       { state.losses++; state.streak = state.streak < 0 ? state.streak - 1 : -1; }
 
@@ -405,6 +421,7 @@
 
     stop('max number of bets reached'); // only logs if nothing else stopped it
     if (isSim()) { cfg.simBalance = state.simBalance; saveCfg(); }
+    saveSess();
     log('All bets finished', 'info');
     writeForm();
     render();
@@ -450,7 +467,18 @@
       border-radius:10px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 6px 24px #0008}
     #dab-panel.min .dab-body{display:none}
     #dab-head{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;
-      background:#213743;border-radius:10px 10px 0 0;cursor:pointer;font-weight:600}
+      background:#213743;border-radius:10px 10px 0 0;cursor:grab;font-weight:600;
+      touch-action:none;user-select:none;-webkit-user-select:none}
+    #dab-head.dragging{cursor:grabbing}
+    #dab-graphhead{display:flex;justify-content:space-between;align-items:center;margin:4px 0 2px}
+    #dab-graphhead span{color:#b1bad3}
+    #dab-reset{height:22px;padding:0 8px;font-size:11px;color:#b1bad3;border:1px solid #2f4553;
+      background:#0f212e;border-radius:4px;cursor:pointer}
+    #dab-sessprofit{font-size:18px;font-weight:700;margin-bottom:6px}
+    #dab-graphbox{position:relative;height:140px;background:#0f212e;border-radius:6px}
+    #dab-graph{width:100%;height:100%;display:block;touch-action:none}
+    #dab-tip{position:absolute;top:6px;left:6px;display:none;background:#213743;border:1px solid #2f4553;
+      border-radius:4px;padding:2px 6px;font-size:11px;pointer-events:none;white-space:nowrap}
     .dab-body{padding:8px 10px}
     .dab-row{display:flex;justify-content:space-between;align-items:center;gap:6px;margin:3px 0}
     .dab-row label{flex:1;color:#b1bad3}
@@ -478,7 +506,7 @@
   const panel = document.createElement('div');
   panel.id = 'dab-panel';
   panel.innerHTML = `
-    <div id="dab-head"><span>🎲 Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
+    <div id="dab-head" title="Drag to move, tap to collapse"><span><span style="color:#7a8ea0;margin-right:4px">⠿</span>Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
       <span id="dab-toggle">–</span></div>
     <div class="dab-body">
       ${FIELDS.map(([key, label, type, opts, show]) => `
@@ -491,6 +519,9 @@
               : `<input id="dab-${key}" type="${type}" step="any" autocomplete="off">`}
         </div>`).join('')}
       <button id="dab-btn">START</button>
+      <div id="dab-graphhead"><span>Profit (since reset)</span><button id="dab-reset" title="Clear graph and stats">↻ Reset</button></div>
+      <div id="dab-sessprofit">Rp 0</div>
+      <div id="dab-graphbox"><canvas id="dab-graph"></canvas><div id="dab-tip"></div></div>
       <div id="dab-stats"></div>
       <div id="dab-log"></div>
     </div>`;
@@ -581,15 +612,95 @@
       next = `${idr(b.amount)} @x${fmt(b.mult, 4)}` + (b.step ? ` (step ${b.step}, base ${idr(state.acund.base)})` : '');
     }
 
+    const sp = $('sessprofit');
+    sp.textContent = signed(idr(sess.profit), sess.profit) + (sim ? '' : inCoin(sess.profit));
+    sp.style.color = sess.profit >= 0 ? '#1fff20' : '#ed4163';
+
     $('stats').innerHTML = `
-      <span>Bets: ${state.bets}</span><span>Streak: ${state.streak}</span>
-      <span>Wins: ${state.wins}</span><span>Losses: ${state.losses}</span>
+      <span>Bets: ${sess.bets}</span><span>Streak: ${state.streak}</span>
+      <span style="color:#1fff20">Wins: ${sess.wins}</span><span style="color:#ed4163">Losses: ${sess.losses}</span>
       <span>Speed: ${speed} bets/s</span><span>Avg reply: ${ping}</span>
-      <span class="full">Wagered: ${idr(state.wagered)}</span>
+      <span class="full">Wagered: ${idr(sess.wagered)}</span>
+      <span class="full">This run: ${signed(idr(state.profit), state.profit)} in ${state.bets} bets</span>
       <span class="full">Next: ${next}</span>
-      ${sim ? `<span class="full">Sim balance: ${idr(state.startedAt ? state.simBalance : cfg.simBalance)}</span>` : ''}
-      <span class="full" style="color:${state.profit >= 0 ? '#1fff20' : '#ed4163'}">
-        Profit: ${signed(idr(state.profit), state.profit)}${sim ? '' : inCoin(state.profit)}</span>`;
+      ${sim ? `<span class="full">Sim balance: ${idr(state.startedAt ? state.simBalance : cfg.simBalance)}</span>` : ''}`;
+
+    drawGraphSoon();
+  }
+
+  /* ---------- PnL graph (green above 0, red below, like Stake's live stats) ---------- */
+
+  let graphHover = null, lastGraphDraw = 0, graphTimer = null;
+
+  function drawGraphSoon() {
+    const now = performance.now();
+    if (now - lastGraphDraw > 100) { lastGraphDraw = now; drawGraph(); return; }
+    if (!graphTimer) graphTimer = setTimeout(() => { graphTimer = null; lastGraphDraw = performance.now(); drawGraph(); }, 120);
+  }
+
+  function drawGraph() {
+    const cv = $('graph');
+    const W = cv.clientWidth, H = cv.clientHeight;
+    if (!W || !H) return; // panel collapsed
+    const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    }
+    const x = cv.getContext('2d');
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    x.clearRect(0, 0, W, H);
+
+    const pts = sess.pts;
+    const last = pts[pts.length - 1][0] || 1;
+    let mn = 0, mx = 0;
+    for (const p of pts) { if (p[1] < mn) mn = p[1]; if (p[1] > mx) mx = p[1]; }
+    const pad = 8, range = (mx - mn) || 1;
+    const X = (b) => pad + (b / last) * (W - 2 * pad);
+    const Y = (v) => pad + ((mx - v) * (H - 2 * pad)) / range;
+    const zero = Y(0);
+
+    const line = () => {
+      x.beginPath();
+      pts.forEach((p, i) => (i ? x.lineTo(X(p[0]), Y(p[1])) : x.moveTo(X(p[0]), Y(p[1]))));
+    };
+    const area = () => { line(); x.lineTo(X(pts[pts.length - 1][0]), zero); x.lineTo(X(0), zero); x.closePath(); };
+
+    [[0, zero, 'rgba(31,255,32,0.18)', '#1fff20'], [zero, H, 'rgba(237,65,99,0.20)', '#ed4163']]
+      .forEach(([y0, y1, fill, stroke]) => {
+        x.save();
+        x.beginPath(); x.rect(0, y0, W, y1 - y0); x.clip();
+        area(); x.fillStyle = fill; x.fill();
+        line(); x.strokeStyle = stroke; x.lineWidth = 2; x.lineJoin = 'round'; x.lineCap = 'round'; x.stroke();
+        x.restore();
+      });
+
+    x.strokeStyle = '#557086'; x.lineWidth = 1; x.setLineDash([4, 4]);
+    x.beginPath(); x.moveTo(0, zero); x.lineTo(W, zero); x.stroke(); x.setLineDash([]);
+
+    const tip = $('tip');
+    if (graphHover != null && pts.length > 1) {
+      const p = pts[Math.min(graphHover, pts.length - 1)];
+      x.strokeStyle = '#b1bad3'; x.beginPath(); x.moveTo(X(p[0]), 0); x.lineTo(X(p[0]), H); x.stroke();
+      x.beginPath(); x.arc(X(p[0]), Y(p[1]), 4, 0, Math.PI * 2);
+      x.fillStyle = p[1] >= 0 ? '#1fff20' : '#ed4163'; x.fill();
+      x.lineWidth = 2; x.strokeStyle = '#0f212e'; x.stroke();
+      tip.style.display = 'block';
+      tip.textContent = `Bet #${p[0]}  ${signed(idr(p[1]), p[1])}`;
+      tip.style.color = p[1] >= 0 ? '#1fff20' : '#ed4163';
+    } else {
+      tip.style.display = 'none';
+    }
+  }
+
+  function graphPointer(e) {
+    const r = $('graph').getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 8) / (r.width - 16)));
+    const pts = sess.pts, target = frac * (pts[pts.length - 1][0] || 0);
+    let lo = 0, hi = pts.length - 1; // nearest point by bet number
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid][0] < target) lo = mid + 1; else hi = mid; }
+    if (lo > 0 && Math.abs(pts[lo - 1][0] - target) < Math.abs(pts[lo][0] - target)) lo--;
+    graphHover = lo;
+    drawGraph();
   }
 
   function log(msg, cls = '') {
@@ -602,9 +713,72 @@
   }
 
   $('btn').addEventListener('click', () => (state.running ? stop('by user') : run()));
-  panel.querySelector('#dab-head').addEventListener('click', () => {
+  function toggleMin() {
     panel.classList.toggle('min');
     $('toggle').textContent = panel.classList.contains('min') ? '+' : '–';
+    if (!panel.classList.contains('min')) drawGraph();
+  }
+
+  // --- Movable panel: drag the title bar; a quick tap still collapses/opens it ---
+  function placePanel(left, top) {
+    const w = panel.offsetWidth, headH = $('head').offsetHeight || 36;
+    left = Math.max(0, Math.min(left, window.innerWidth - w));
+    top = Math.max(0, Math.min(top, window.innerHeight - headH));
+    Object.assign(panel.style, {
+      left: left + 'px', top: top + 'px', right: 'auto', bottom: 'auto',
+      maxHeight: Math.max(120, window.innerHeight - top - 8) + 'px',
+    });
+  }
+
+  const head = $('head');
+  let drag = null;
+  head.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return;
+    const r = panel.getBoundingClientRect();
+    drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, left: r.left, top: r.top, moved: false };
+    head.setPointerCapture(e.pointerId);
+  });
+  head.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+    if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+    drag.moved = true;
+    head.classList.add('dragging');
+    placePanel(drag.left + dx, drag.top + dy);
+    e.preventDefault();
+  });
+  head.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const moved = drag.moved;
+    drag = null;
+    head.classList.remove('dragging');
+    if (moved) {
+      const r = panel.getBoundingClientRect();
+      GM_setValue('pos', { left: r.left, top: r.top });
+    } else {
+      toggleMin();
+    }
+  });
+  head.addEventListener('pointercancel', () => { drag = null; head.classList.remove('dragging'); });
+
+  window.addEventListener('resize', () => {
+    const pos = GM_getValue('pos', null);
+    if (pos) placePanel(pos.left, pos.top);
+    drawGraph();
+  });
+
+  // --- Graph: hover / hold to read, Reset to clear ---
+  const cvs = $('graph');
+  cvs.addEventListener('pointermove', graphPointer);
+  cvs.addEventListener('pointerdown', graphPointer);
+  cvs.addEventListener('pointerleave', () => { graphHover = null; drawGraph(); });
+  cvs.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') { graphHover = null; drawGraph(); } });
+  $('reset').addEventListener('click', () => {
+    sess = NEW_SESSION();
+    saveSess();
+    graphHover = null;
+    log('Graph and stats reset', 'info');
+    render();
   });
   $('target').addEventListener('input', () => syncFrom('target'));
   $('chance').addEventListener('input', () => syncFrom('chance'));
@@ -619,6 +793,9 @@
   // Settings saved by older versions: make target/chance consistent.
   if (!('target' in GM_getValue('cfg', {}))) cfg.target = targetFromChance(cfg.condition, cfg.chance);
   cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
+
+  const savedPos = GM_getValue('pos', null);
+  if (savedPos) placePanel(savedPos.left, savedPos.top);
 
   writeForm();
   render();
