@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.12.0
+// @version      0.13.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -66,6 +66,7 @@
   const EXPORT_LIMIT = 100000;
   const GAMES = [['dice', 'Dice'], ['mines', 'Mines']];
   const TILES = 25;
+  const PREHEAT = 50; // Mines heatmap: Rp 0 games to fill the heatmap after a fresh start, Reset or seed change
 
   // "Acund 1.48x": 3 steps, each a multiple of the current base bet.
   const ACUND_STEPS = [
@@ -171,11 +172,29 @@
   let heat = GM_getValue('heat2', null);
   if (!heat || !Array.isArray(heat.since) || heat.since.length !== TILES) heat = NEW_HEAT();
   const saveHeat = () => GM_setValue('heat2', heat);
+  function resetHeat() {
+    heat = NEW_HEAT();
+    saveHeat();
+    state.heatGen++;
+    state.preheat = 0;   // the run loop starts a fresh pre-heat when the heatmap is empty
+    state.lastPicks = [];
+    renderGrid();
+  }
+  // Add one finished game's mine positions: bombed tile → 0, every other tile +1.
+  function updateHeat(r, bet) {
+    if (bet.gen !== state.heatGen || r.mines.length !== bet.mines) return; // heatmap was reset meanwhile
+    for (let i = 0; i < TILES; i++) {
+      if (r.mines.includes(i)) { heat.since[i] = 0; heat.bombed[i] = true; } else heat.since[i]++;
+    }
+    heat.games++;
+    saveHeat();
+  }
 
   const state = {
     running: false, active: 0, inflight: 0, doneResolve: null,
     bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
     customBet: 0, mBet: 0, acund: { step: 0, base: 0 }, lossRun: 0, lastPicks: [],
+    preheat: 0, heatGen: 0, // Mines pre-heat games left; heat generation (changes on every heatmap reset)
     wager: { recovering: false, loss: 0, acund: { step: 0, base: 0 } },
     stake: null,
     rollsSinceSeed: 0, seedAuto: false, seedPending: false, seedBusy: false,
@@ -333,7 +352,7 @@
       await gql({ query: SEED_MUTATION, variables: { seed: randomSeed() } });
       log(state.seedAuto ? 'Seed changed (auto)' : 'Seed changed', 'info');
       state.rollsSinceSeed = 0;
-      heat = NEW_HEAT(); saveHeat(); state.lastPicks = []; renderGrid(); // new seed: start the heatmap again
+      resetHeat(); // new seed: start the heatmap again (and pre-heat if needed)
     } catch (e) {
       log('Seed change failed: ' + e.message, 'err');
     }
@@ -463,7 +482,7 @@
     if (isMines()) {
       if (!state.lastPicks.length) state.lastPicks = cfg.mPick === 'heatmap' ? previewPicks() : minesPicks();
       const fields = state.lastPicks;
-      return { game: 'mines', amount: round2(state.mBet), fields, mines: minesN(),
+      return { game: 'mines', gen: state.heatGen, amount: round2(state.mBet), fields, mines: minesN(),
         mult: fields.length ? minesMult(minesN(), fields.length) : 0, cond: `${minesN()} mines`, target: fields.map((f) => f + 1).join(' ') };
     }
     if (isWager()) {
@@ -478,13 +497,7 @@
 
   function afterResult(r, bet) {
     if (bet.game === 'mines') {
-      if (r.mines.length === bet.mines) { // bombed tile → 0, every other tile +1
-        for (let i = 0; i < TILES; i++) {
-          if (r.mines.includes(i)) { heat.since[i] = 0; heat.bombed[i] = true; } else heat.since[i]++;
-        }
-        heat.games++;
-        saveHeat();
-      }
+      updateHeat(r, bet);
       state.lastPicks = []; // re-pick next game (heatmap may have changed)
       const mode = r.won ? cfg.mOnWin : cfg.mOnLoss;
       const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
@@ -698,6 +711,36 @@
           continue;
         }
 
+        // Mines heatmap: 50 background games at Rp 0 to fill the heatmap (not counted anywhere else).
+        if (isMines() && cfg.mPick === 'heatmap') {
+          if (heat.games === 0 && state.preheat === 0) {
+            state.preheat = PREHEAT;
+            log(`Pre-heat started (${PREHEAT} games at Rp 0)`, 'info');
+            render();
+          }
+          if (state.preheat > 0) {
+            const fields = previewPicks();
+            const pb = { game: 'mines', gen: state.heatGen, amount: 0, fields, mines: minesN(), mult: minesMult(minesN(), fields.length) };
+            let pr = null, perr = '';
+            state.inflight++;
+            try { pr = await placeBet(pb); } catch (e) { perr = e.message || String(e); }
+            state.inflight--;
+            if (!pr) {
+              const slow = /slow down|too many requests|HTTP 429/i.test(perr);
+              if (!slow) log('Error: ' + perr, 'err');
+              await sleep(slow ? 1000 : 2000);
+              continue;
+            }
+            if (pb.gen === state.heatGen) {
+              updateHeat(pr, pb);
+              if (state.preheat > 0 && --state.preheat === 0) log('Pre-heat done', 'info');
+            }
+            renderGrid(pr.won ? [] : pr.hits, fields);
+            render();
+            continue;
+          }
+        }
+
         const bet = planNext();
         const walletAmt = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
 
@@ -782,7 +825,7 @@
 
     Object.assign(state, {
       running: true, inflight: 0, bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
-      simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0, rollsSinceSeed: 0,
+      simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0, rollsSinceSeed: 0, preheat: 0,
     });
     restartProgression();
     keepAwake(true);
@@ -1156,7 +1199,9 @@
         : `${idr(b.amount)} @${xMult(b.mult)} ${b.cond === 'above' ? 'over' : 'under'}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
     }
     let status = '';
-    if (!isMines() && isWager()) {
+    if (state.running && state.preheat > 0)
+      status = `<span class="full" style="color:#54a0ff">Pre-heating ${PREHEAT - state.preheat}/${PREHEAT}</span>`;
+    if (!status && !isMines() && isWager()) {
       const w = state.wager;
       status = w.recovering && w.bonus && w.loss <= 0
         ? `<span class="full" style="color:#feca57">Status: Recovery, playing +1 cycle (step ${w.acund.step + 1})</span>`
@@ -1599,7 +1644,7 @@
     sess = NEW_SESSION();
     sessions[cfg.game] = sess;
     exportsByGame[cfg.game] = exportRows = [];
-    if (isMines()) { heat = NEW_HEAT(); saveHeat(); state.lastPicks = []; renderGrid(); }
+    if (isMines()) resetHeat();
     saveSess();
     graphHover = null;
     log('Graph, records and stats reset', 'info');
