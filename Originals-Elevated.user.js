@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.15.0
+// @version      0.16.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -124,6 +124,7 @@
     maxBets: 0,           // max roll number, 0 = no limit
     speed: 'normal',      // 'normal' (wait for Stake) or 'max' (5 at once, fixed bet only)
     autoSeed: 0,          // change seed every N rolls (0 = off)
+    keepAlive: 'off',     // 'on' = play near-silent audio while running so the browser keeps the tab alive
     wagerBet: 2000,       // Acund Wager mode: bet at 99% (IDR)
     wagerLimit: 10000,    // switch to recovery when wager loss goes above this (IDR)
     recoveryBase: 400,    // Acund 1.48x base bet during recovery (IDR)
@@ -305,6 +306,18 @@
     )) || ('HTTP ' + res.status);
   }
 
+  // Bet requests also ask for Stake's public bet ID ("iid"); if Stake refuses that field, stop asking.
+  let noIid = false;
+  async function betGql(body) {
+    if (!noIid) {
+      try { return await gql(Object.assign({}, body, { query: body.query.replace(/\bid (?=amount|active)/, 'id iid ') })); }
+      catch (e) { if (!/iid/i.test(e.message || '')) throw e; noIid = true; }
+    }
+    return gql(body);
+  }
+  const betIdOf = (x) => (x && x.iid ? String(x.iid).replace(/^[a-z]+:/i, '') : (x && x.id) || '');
+  const fmtBetId = (id) => (/^\d+$/.test(id) ? Number(id).toLocaleString('en-US') : id);
+
   async function gql(body) {
     const token = getToken();
     const headers = { 'content-type': 'application/json' };
@@ -333,6 +346,29 @@
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }
+
+  // Keep-alive: a looping, almost silent sound. Browsers usually don't freeze a tab that plays audio.
+  let keepAliveEl = null;
+  function quietWavUrl() {
+    const rate = 8000, n = rate; // 1 second
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (i % 2 ? 1 : -1) * 2, true); // tiny signal, not true silence
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  }
+  function keepAliveAudio(on) {
+    try {
+      if (on && cfg.keepAlive === 'on') {
+        if (!keepAliveEl) { keepAliveEl = new Audio(quietWavUrl()); keepAliveEl.loop = true; keepAliveEl.volume = 0.02; }
+        keepAliveEl.play().catch(() => {});
+        if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Originals Elevated running' });
+      } else if (keepAliveEl) keepAliveEl.pause();
+    } catch (e) { /* not supported */ }
   }
 
   // Keep the phone screen on while a run is going (if the browser supports it).
@@ -398,11 +434,12 @@
     state.seedBusy = false;
     state.seedPending = false;
     state.seedAuto = false;
+    state.seedWaitLogged = false;
     renderSeedButton();
   }
 
   async function diceRoll(walletAmount, bet) {
-    const data = await gql({
+    const data = await betGql({
       query: DICE_MUTATION,
       variables: {
         amount: walletAmount, target: bet.target, condition: bet.cond,
@@ -416,7 +453,7 @@
 
   // One Mines game: play the chosen tiles and cash out (or hit a bomb).
   async function minesCall(query, variables, key) {
-    const data = await gql({ query, variables });
+    const data = await betGql({ query, variables });
     return data && data[key];
   }
 
@@ -448,7 +485,7 @@
     const hit = lastRound != null && mines.includes(lastRound) ? lastRound : (hits.length ? hits[0] : null); // the bomb you hit
     const won = mines.length ? hits.length === 0 : g.payoutMultiplier > 0;
     const mult = won ? (g.payoutMultiplier > 0 ? g.payoutMultiplier : bet.mult) : 0;
-    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, mines, hits, hit };
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, mines, hits, hit, betId: betIdOf(g) };
   }
 
   // One bet. Amounts are IDR. Simulation places a REAL 0-value bet (real result)
@@ -464,7 +501,7 @@
       ? (bet.cond === 'above' ? result > bet.target : result < bet.target)
       : d.payoutMultiplier > 0;
     const mult = won ? (d.payoutMultiplier > 0 ? d.payoutMultiplier : bet.mult) : 0;
-    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won };
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, betId: betIdOf(d) };
   }
 
   /* ------------------------------------------------------------------ *
@@ -580,11 +617,12 @@
         if (r.won) { sp.spent = 0; fresh = true; }
         else {
           sp.spent = round2(sp.spent + r.amount);
-          sp.tiles = sp.tiles.filter((t) => t !== r.hit); // remove only the tile you hit
+          // remove every one of your tiles that had a bomb (Stake shows them all when the game ends)
+          sp.tiles = r.mines.length ? sp.tiles.filter((t) => !r.mines.includes(t)) : sp.tiles.filter((t) => t !== r.hit);
           if (!sp.tiles.length) { log(`Ladder used up: wrote off ${idr(sp.spent)}`, 'warn'); sp.spent = 0; fresh = true; }
         }
         if (fresh) { // new ladder: heatmap back to 0, leave out the last game's bomb tiles
-          renderGrid(r.won ? [] : [r.hit], bet.fields);
+          renderGrid(r.won ? [] : r.hits, bet.fields);
           resetHeat();
           newLadder(lastBombs);
           renderGrid();
@@ -608,7 +646,7 @@
         const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
         state.mBet = mode === 'increase' ? round2(state.mBet * (1 + pct / 100)) : cfg.mBaseBet;
       }
-      renderGrid(r.won ? [] : [r.hit], bet.fields);
+      renderGrid(r.won ? [] : r.hits, bet.fields);
       return;
     }
     if (isWager()) {
@@ -770,6 +808,7 @@
     state.running = false;
     if (wasRunning) {
       keepAwake(false);
+      keepAliveAudio(false);
       if (reason) log('Stopped: ' + reason, 'warn');
     }
     render();
@@ -797,7 +836,7 @@
     if (++sessDirty >= 25) saveSess();
 
     exportRows.push([sess.bets, new Date().toISOString(), cfg.mode, stratLabel(), bet.cond, bet.target,
-      r.amount, r.mult, net, sess.profit]);
+      r.amount, r.mult, net, sess.profit, r.betId || '', r.mines ? r.mines.map((m) => m + 1).join(' ') : '']);
     if (exportRows.length > EXPORT_LIMIT) exportRows.splice(0, exportRows.length - EXPORT_LIMIT);
     expDirty = true; saveExports(false);
 
@@ -824,8 +863,12 @@
         if (state.limited && cfg.maxBets - state.inflight <= 0) { stop('max roll number reached'); break; }
 
         // Change seed between bets, once nothing is in flight.
-        if (state.seedPending) {
+        const spamMidLadder = isMines() && cfg.mStrat === 'spam' && state.spam.spent > 0; // ladder still going
+        if (state.seedPending && spamMidLadder) {
+          if (!state.seedWaitLogged) { log('Seed change waiting for the ladder to finish', 'info'); state.seedWaitLogged = true; renderSeedButton(); }
+        } else if (state.seedPending) {
           if (state.seedBusy || state.inflight > 0) { await sleep(20); continue; }
+          state.seedWaitLogged = false;
           await changeSeed();
           continue;
         }
@@ -1035,6 +1078,7 @@
     ['maxBets', 'Max roll number (0 = no limit)', 'number'],
     ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { game: 'dice', strat: 'custom' }],
     ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number'],
+    ['keepAlive', 'Keep alive with screen off (test)', 'select', [['off', 'Off'], ['on', 'On']]],
   ];
   const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid'].includes(f[2]));
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
@@ -1138,6 +1182,13 @@
     .dab-tile2{aspect-ratio:1;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;
       font-size:13px;color:#05080a;cursor:pointer;border:2px solid transparent;user-select:none;transition:background .2s}
     .dab-tile2.sel{border:4px solid #b56cff;box-shadow:0 0 0 2px #e6ccff,0 0 12px 3px rgba(181,108,255,.85)}
+    .dab-livebar{display:grid;grid-template-columns:52px 1fr 52px;gap:6px;margin-top:8px;align-items:center}
+    .dab-livebar button{height:38px;border-radius:6px;border:1px solid #2f4553;background:#213743;color:#fff;font-size:15px;font-weight:700;cursor:pointer}
+    .dab-lbet{height:38px;background:#0f212e;border:1px solid #2f4553;border-radius:6px;display:flex;flex-direction:column;align-items:center;justify-content:center}
+    .dab-lbet span{font-size:10px;color:#7a8ea0}
+    .dab-lbet b{font-size:15px;color:#fff}
+    .dab-lstart{width:100%;margin-top:6px;height:44px;border:0;border-radius:6px;font-weight:700;font-size:15px;cursor:pointer;background:#1fff20;color:#05080a}
+    .dab-lstart.stop{background:#ed4163;color:#fff}
     .dab-mclear{width:100%;margin-top:6px;height:26px;border-radius:4px;border:1px solid #b56cff;background:transparent;color:#d9b8ff;font-size:12px;cursor:pointer}
     .dab-tile2.hit{background:#ed4163 !important;color:#fff;animation:dabflash .7s ease-out}
     .dab-tile2.locked{cursor:default}
@@ -1161,6 +1212,12 @@
         <div class="dab-mhead"><span id="dab-mhint">Tap tiles to choose</span><span id="dab-mgames"></span></div>
         <div id="dab-grid">${Array.from({ length: TILES }, (_, i) => `<div class="dab-tile2" data-t="${i}"></div>`).join('')}</div>
         <div class="dab-mpay"><span id="dab-msel"></span><span id="dab-mpayout"></span></div>
+        <div id="dab-livebar" class="dab-livebar">
+          <button id="dab-lhalf" title="Halve the bet">½</button>
+          <div class="dab-lbet"><span>Bet</span><b id="dab-lbetv"></b></div>
+          <button id="dab-ldbl" title="Double the bet">x2</button>
+        </div>
+        <button id="dab-lstart" class="dab-lstart">START</button>
         <button id="dab-mclear" class="dab-mclear">Clear selection</button>
       </div>`;
     }
@@ -1313,6 +1370,8 @@
       row.style.display = show ? '' : 'none';
     });
     $('mclear').style.display = ((mstrat === 'custom' || mstrat === 'stake') && pick === 'manual') || mstrat === 'live' ? '' : 'none';
+    $('livebar').style.display = mstrat === 'live' ? '' : 'none';
+    $('lstart').style.display = mstrat === 'live' ? '' : 'none';
     $('tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.game === game));
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
@@ -1328,13 +1387,16 @@
     const b = $('seed');
     const waiting = state.seedPending || state.seedBusy;
     b.disabled = waiting;
-    b.textContent = waiting ? 'Changing…' : '↻ Change seed';
+    b.textContent = !waiting ? '↻ Change seed' : state.seedWaitLogged ? 'After ladder…' : 'Changing…';
   }
 
   function render() {
     const btn = $('btn');
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
+    $('lstart').textContent = btn.textContent;
+    $('lstart').classList.toggle('stop', state.running);
+    $('lbetv').textContent = idr(cfg.mBaseBet);
     for (const [key, , type] of INPUTS) setDisabled(key, type, state.running && LOCKED_WHILE_RUNNING.includes(key));
     $('tabs').querySelectorAll('button').forEach((b) => { b.disabled = state.running; });
 
@@ -1408,6 +1470,7 @@
     const cls = r.won ? 'win' : 'loss';
     const pay = r.hits && !r.won ? '💣' + (r.hits.length > 1 ? '×' + r.hits.length : '') : xMult(r.mult);
     const tr = document.createElement('tr');
+    if (r.betId) tr.title = 'Stake bet ID ' + fmtBetId(r.betId) + (r.mines && r.mines.length ? ' · mines on tiles ' + r.mines.map((m) => m + 1).join(', ') : '');
     tr.innerHTML = `<td class="c-n">${num(sess.bets, 0)}</td><td class="c-t">${clock()}</td><td class="c-b">${num(r.amount)}</td>` +
       `<td class="c-p ${cls}">${pay}</td><td class="c-r ${cls}">${signed(num(net), net)}</td>`;
     addRow(tr);
@@ -1716,7 +1779,21 @@
 
   /* ---------- events ---------- */
 
-  $('btn').addEventListener('click', () => (state.running ? stop('by user') : run()));
+  function startStop() {
+    if (state.running) { stop('by user'); return; }
+    keepAliveAudio(true); // must start inside the tap
+    run();
+  }
+  $('btn').addEventListener('click', startStop);
+  $('lstart').addEventListener('click', startStop);
+  function setLiveBet(v) {
+    cfg.mBaseBet = Math.max(isSim() ? 0 : 2, Math.round(v));
+    setField('mBaseBet', 'number', cfg.mBaseBet);
+    saveCfg();
+    render(); // used from the next game
+  }
+  $('lhalf').addEventListener('click', () => setLiveBet(cfg.mBaseBet / 2));
+  $('ldbl').addEventListener('click', () => setLiveBet(Math.max(1, cfg.mBaseBet) * 2));
 
   $('seed').addEventListener('click', () => {
     if (state.seedPending || state.seedBusy) return;
@@ -1850,7 +1927,7 @@
   });
 
   $('export').addEventListener('click', () => {
-    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr'];
+    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', 'mines'];
     const cell = (v) => (typeof v === 'string' && /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const lines = [head.join(','), ...exportRows.map((r) => r.map(cell).join(','))];
     lines.push('', 'summary,value',
