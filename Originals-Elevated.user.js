@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.13.0
+// @version      0.14.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -63,10 +63,10 @@
   const FLIP_AFTER = 5;     // Acund: switch over/under after this many losses in a row
   const WAGER_CHANCE = 99;  // Acund Wager mode: x1.00 — a win returns the bet, a loss costs it
   const TOP_UP = 10000000;  // simulation top up
-  const EXPORT_LIMIT = 100000;
+  const EXPORT_LIMIT = 20000; // bets kept per game for Export CSV (saved across reloads)
   const GAMES = [['dice', 'Dice'], ['mines', 'Mines']];
   const TILES = 25;
-  const PREHEAT = 50; // Mines heatmap: Rp 0 games to fill the heatmap after a fresh start, Reset or seed change
+  const PREHEAT = 16; // Mines heatmap: Rp 0 games to fill the heatmap after a fresh start, Reset or seed change
 
   // "Acund 1.48x": 3 steps, each a multiple of the current base bet.
   const ACUND_STEPS = [
@@ -93,6 +93,10 @@
     ['stop', 'Stop autobet'],
   ];
   const NO_VALUE_ACTIONS = ['switch', 'resetBet', 'resetChance', 'stop'];
+  const DICE_ONLY_ACTIONS = ['incChancePct', 'decChancePct', 'addChance', 'subChance', 'setChance', 'switch', 'resetChance'];
+  const MINES_ACTIONS = ACTIONS.filter((a) => !DICE_ONLY_ACTIONS.includes(a[0]));
+  const MINES_STRATS = [['custom', 'Custom'], ['spam', 'Acund Spam'], ['m148', 'Mines 1.48x'], ['stake', 'Stake Original Strategy']];
+  const M148_STEPS = [{ factor: 1, tiles: 3 }, { factor: 1.5, tiles: 2 }, { factor: 2, tiles: 1 }];
   const NEW_RULE = () => ({ on: 'every', n: 1, of: 'losses', amt: 0, act: 'incBetPct', val: 100 });
 
   /* ------------------------------------------------------------------ *
@@ -129,6 +133,10 @@
     mPick: 'manual',      // 'manual' (your tiles) or 'heatmap' (greenest tiles)
     mHeatN: 5,            // heatmap: how many tiles
     mSelected: [6, 8, 12, 16, 18], // manual tiles (0–24)
+    mStrat: 'custom',     // Mines strategy: 'custom', 'spam', 'm148' or 'stake'
+    mTarget: 1000,        // Acund Spam: target profit per win (IDR)
+    mStakeName: '',       // Mines Stake Original Strategy
+    mStakeRules: [{ on: 'every', n: 1, of: 'losses', amt: 0, act: 'incBetPct', val: 100 }, { on: 'every', n: 1, of: 'wins', amt: 0, act: 'resetBet', val: 0 }],
     stakeName: '',        // Stake Original Strategy: name in the editor
     stakeRules: [NEW_RULE(), Object.assign(NEW_RULE(), { of: 'wins', act: 'resetBet' })],
   };
@@ -141,12 +149,19 @@
   if (!('target' in savedCfg)) cfg.target = cfg.condition === 'above' ? 100 - cfg.chance : cfg.chance;
   if (!Array.isArray(cfg.stakeRules)) cfg.stakeRules = DEFAULTS.stakeRules;
   if (!Array.isArray(cfg.mSelected)) cfg.mSelected = DEFAULTS.mSelected;
+  if (!Array.isArray(cfg.mStakeRules)) cfg.mStakeRules = DEFAULTS.mStakeRules;
+  if (!MINES_STRATS.some((m) => m[0] === cfg.mStrat)) cfg.mStrat = 'custom';
   if (!GAMES.some((g) => g[0] === cfg.game)) cfg.game = 'dice';
   cfg.mMines = String(cfg.mMines);
   const saveCfg = () => GM_setValue('cfg', cfg);
 
-  let strats = GM_getValue('strats', {}); // saved Stake Original Strategies: { name: { rules } }
-  const saveStrats = () => GM_setValue('strats', strats);
+  // Saved Stake Original Strategies, one list per game: { name: { rules } }
+  const stratsByGame = { dice: GM_getValue('strats', {}), mines: GM_getValue('stratsMines', {}) };
+  const S = () => stratsByGame[cfg.game];
+  const saveStrats = () => GM_setValue(cfg.game === 'mines' ? 'stratsMines' : 'strats', S());
+  const RK = () => (cfg.game === 'mines' ? 'mStakeRules' : 'stakeRules');   // rules in the editor
+  const NK = () => (cfg.game === 'mines' ? 'mStakeName' : 'stakeName');     // name in the editor
+  const curActions = () => (cfg.game === 'mines' ? MINES_ACTIONS : ACTIONS);
 
   // Session = what the graph, records and stats show. Keeps adding until Reset.
   const NEW_SESSION = () => ({
@@ -164,8 +179,20 @@
   let sess = sessions[cfg.game];
   let sessDirty = 0;
   const saveSess = () => { GM_setValue(SESS_KEY[cfg.game], sess); sessDirty = 0; };
-  const exportsByGame = { dice: [], mines: [] }; // every bet since Reset while the page is open (for Export CSV)
+  // Every bet since Reset (last 20.000 per game), saved so it survives reloads (for Export CSV).
+  const EXP_KEY = { dice: 'expDice', mines: 'expMines' };
+  const exportsByGame = { dice: GM_getValue(EXP_KEY.dice, []), mines: GM_getValue(EXP_KEY.mines, []) };
   let exportRows = exportsByGame[cfg.game];
+  let expDirty = false, expSavedAt = 0;
+  function saveExports(force) {
+    if (!expDirty) return;
+    if (!force && performance.now() - expSavedAt < 10000) return;
+    GM_setValue(EXP_KEY.dice, exportsByGame.dice);
+    GM_setValue(EXP_KEY.mines, exportsByGame.mines);
+    expDirty = false; expSavedAt = performance.now();
+  }
+  window.addEventListener('pagehide', () => saveExports(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) saveExports(true); });
 
   // Mines heatmap: games since each tile's last bomb (reset by Reset and by a seed change).
   const NEW_HEAT = () => ({ since: new Array(TILES).fill(0), bombed: new Array(TILES).fill(false), games: 0 });
@@ -178,6 +205,7 @@
     state.heatGen++;
     state.preheat = 0;   // the run loop starts a fresh pre-heat when the heatmap is empty
     state.lastPicks = [];
+    if (state.m148) state.m148.picks = [];
     renderGrid();
   }
   // Add one finished game's mine positions: bombed tile → 0, every other tile +1.
@@ -195,6 +223,10 @@
     bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
     customBet: 0, mBet: 0, acund: { step: 0, base: 0 }, lossRun: 0, lastPicks: [],
     preheat: 0, heatGen: 0, // Mines pre-heat games left; heat generation (changes on every heatmap reset)
+    spam: { tiles: [], spent: 0 },                 // Acund Spam ladder
+    m148: { step: 0, base: 0, picks: [] },         // Mines 1.48x
+    mstake: null,                                  // Mines Stake Original Strategy
+    limited: false,                                // Max roll number counting down
     wager: { recovering: false, loss: 0, acund: { step: 0, base: 0 } },
     stake: null,
     rollsSinceSeed: 0, seedAuto: false, seedPending: false, seedBusy: false,
@@ -211,7 +243,9 @@
   const isStake = () => cfg.strategy === 'stake';
   const isIdr = () => cfg.currency === 'idr';
   const walletName = () => cfg.currency.toUpperCase();
-  const stratLabel = () => (isMines() ? `Mines (${cfg.mPick})` : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
+  const mStratLabel = () => (MINES_STRATS.find((m) => m[0] === cfg.mStrat) || [0, cfg.mStrat])[1];
+  const stratLabel = () => (isMines() ? `Mines ${mStratLabel()}` : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
+  const usesPick = () => cfg.mStrat === 'custom' || cfg.mStrat === 'stake'; // strategies where you choose tiles
 
   /* ------------------------------------------------------------------ *
    * 3. HELPERS
@@ -404,9 +438,12 @@
     if (!g) throw new Error('Unexpected response');
     const mines = (g.state && Array.isArray(g.state.mines)) ? g.state.mines : [];
     const hits = bet.fields.filter((f) => mines.includes(f));
+    const rounds = (g.state && Array.isArray(g.state.rounds)) ? g.state.rounds : [];
+    const lastRound = rounds.length ? rounds[rounds.length - 1].field : null;
+    const hit = lastRound != null && mines.includes(lastRound) ? lastRound : (hits.length ? hits[0] : null); // the bomb you hit
     const won = mines.length ? hits.length === 0 : g.payoutMultiplier > 0;
     const mult = won ? (g.payoutMultiplier > 0 ? g.payoutMultiplier : bet.mult) : 0;
-    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, mines, hits };
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, mines, hits, hit };
   }
 
   // One bet. Amounts are IDR. Simulation places a REAL 0-value bet (real result)
@@ -478,12 +515,41 @@
     return cfg.mSelected.filter((i) => i >= 0 && i < TILES).slice(0, maxK);
   }
 
+  const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+  // Acund Spam: a new ladder plays every tile except as many random tiles as there are mines.
+  function newLadder() {
+    state.spam.tiles = shuffle([...Array(TILES).keys()]).slice(minesN()); // random order: the first bomb in this order is the one "hit"
+  }
+
+  // Heatmap: tiles sharing the highest "games since last bomb".
+  function topGroup() {
+    const max = Math.max(...heat.since);
+    return { max, tiles: heat.since.map((c, i) => (c === max ? i : -1)).filter((i) => i >= 0) };
+  }
+
+  function minesBet(amount, fields, extra) {
+    const m = minesN();
+    return Object.assign({ game: 'mines', gen: state.heatGen, amount, fields, mines: m,
+      mult: fields.length ? minesMult(m, fields.length) : 0, cond: `${m} mines`, target: fields.map((f) => f + 1).join(' ') }, extra || {});
+  }
+
   function planNext() {
     if (isMines()) {
+      if (cfg.mStrat === 'spam') {
+        const sp = state.spam;
+        if (!sp.tiles.length) newLadder();
+        const mult = minesMult(minesN(), sp.tiles.length);
+        const minBet = isSim() ? 0 : 2;
+        const amount = Math.max(minBet, Math.ceil((cfg.mTarget + sp.spent) / (mult - 1)));
+        return minesBet(amount, sp.tiles, { ladder: sp.tiles.length });
+      }
+      if (cfg.mStrat === 'm148') {
+        const m = state.m148, st = M148_STEPS[m.step];
+        return minesBet(round2(m.base * st.factor), m.picks, { step: m.step + 1, base: m.base, waiting: !m.picks.length, wantTiles: st.tiles });
+      }
       if (!state.lastPicks.length) state.lastPicks = cfg.mPick === 'heatmap' ? previewPicks() : minesPicks();
-      const fields = state.lastPicks;
-      return { game: 'mines', gen: state.heatGen, amount: round2(state.mBet), fields, mines: minesN(),
-        mult: fields.length ? minesMult(minesN(), fields.length) : 0, cond: `${minesN()} mines`, target: fields.map((f) => f + 1).join(' ') };
+      return minesBet(round2(cfg.mStrat === 'stake' ? state.mstake.bet : state.mBet), state.lastPicks);
     }
     if (isWager()) {
       const w = state.wager;
@@ -499,10 +565,27 @@
     if (bet.game === 'mines') {
       updateHeat(r, bet);
       state.lastPicks = []; // re-pick next game (heatmap may have changed)
-      const mode = r.won ? cfg.mOnWin : cfg.mOnLoss;
-      const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
-      state.mBet = mode === 'increase' ? round2(state.mBet * (1 + pct / 100)) : cfg.mBaseBet;
-      renderGrid(r.won ? [] : r.hits, bet.fields);
+      if (cfg.mStrat === 'spam') {
+        const sp = state.spam;
+        if (r.won) { sp.spent = 0; newLadder(); }
+        else {
+          sp.spent = round2(sp.spent + r.amount);
+          sp.tiles = sp.tiles.filter((t) => t !== r.hit); // remove only the tile you hit
+          if (!sp.tiles.length) { log(`Ladder used up: wrote off ${idr(sp.spent)}`, 'warn'); sp.spent = 0; newLadder(); }
+        }
+      } else if (cfg.mStrat === 'm148') {
+        acundAdvance(state.m148, r.won, cfg.mBaseBet); // win → next step; loss → base doubles, back to step 1
+        renderGrid(r.won ? [] : [r.hit], bet.fields);
+        resetHeat(); // after every real bet: start the heatmap again
+        return;
+      } else if (cfg.mStrat === 'stake') {
+        stakeAfter(r, state.mstake, cfg.mStakeRules, true);
+      } else {
+        const mode = r.won ? cfg.mOnWin : cfg.mOnLoss;
+        const pct = r.won ? cfg.mOnWinPct : cfg.mOnLossPct;
+        state.mBet = mode === 'increase' ? round2(state.mBet * (1 + pct / 100)) : cfg.mBaseBet;
+      }
+      renderGrid(r.won ? [] : [r.hit], bet.fields);
       return;
     }
     if (isWager()) {
@@ -536,7 +619,7 @@
       return;
     }
     if (isAcund()) { acundAdvance(state.acund, r.won, cfg.baseBet); trackFlip(r.won); return; }
-    if (isStake()) { stakeAfter(r); return; }
+    if (isStake()) { stakeAfter(r, state.stake, cfg.stakeRules, false); return; }
     if (workerCount() > 1) return; // fixed bet at Max speed
     const mode = r.won ? cfg.onWin : cfg.onLoss;
     const pct = r.won ? cfg.onWinPct : cfg.onLossPct;
@@ -548,9 +631,9 @@
   function newStakeState() {
     return { bet: cfg.baseBet, chance: cfg.chance, cond: cfg.condition, bets: 0, wins: 0, losses: 0, winStreak: 0, loseStreak: 0 };
   }
+  const newMStake = () => ({ bet: cfg.mBaseBet, bets: 0, wins: 0, losses: 0, winStreak: 0, loseStreak: 0 });
 
-  function ruleFires(rule, won) {
-    const s = state.stake;
+  function ruleFires(rule, won, s) {
     const amt = Number(rule.amt) || 0, p = state.profit;
     switch (rule.on) {
       case 'profitGt': return p > amt;
@@ -573,8 +656,9 @@
     return false;
   }
 
-  function applyAction(rule) {
-    const s = state.stake, v = Number(rule.val) || 0;
+  function applyAction(rule, s, mines) {
+    const v = Number(rule.val) || 0;
+    if (mines && DICE_ONLY_ACTIONS.includes(rule.act)) return; // no win chance / direction in Mines
     switch (rule.act) {
       case 'incBetPct': s.bet *= 1 + v / 100; break;
       case 'decBetPct': s.bet *= 1 - v / 100; break;
@@ -587,20 +671,19 @@
       case 'subChance': s.chance -= v; break;
       case 'setChance': s.chance = v; break;
       case 'switch': s.cond = s.cond === 'above' ? 'below' : 'above'; break;
-      case 'resetBet': s.bet = cfg.baseBet; break;
+      case 'resetBet': s.bet = mines ? cfg.mBaseBet : cfg.baseBet; break;
       case 'resetChance': s.chance = cfg.chance; break;
       case 'stop': stop('strategy rule: stop autobet'); break;
     }
     s.bet = Math.max(0, round2(s.bet));
-    s.chance = clamp(round4(s.chance), 0.01, 99);
+    if (!mines) s.chance = clamp(round4(s.chance), 0.01, 99);
   }
 
-  function stakeAfter(r) {
-    const s = state.stake;
+  function stakeAfter(r, s, rules, mines) {
     s.bets++;
     if (r.won) { s.wins++; s.winStreak++; s.loseStreak = 0; } else { s.losses++; s.loseStreak++; s.winStreak = 0; }
-    for (const rule of cfg.stakeRules) { // top to bottom, every rule that matches
-      if (ruleFires(rule, r.won)) applyAction(rule);
+    for (const rule of rules) { // top to bottom, every rule that matches
+      if (ruleFires(rule, r.won, s)) applyAction(rule, s, mines);
     }
   }
 
@@ -611,6 +694,9 @@
     state.acund = { step: 0, base: cfg.baseBet };
     state.wager = { recovering: false, loss: 0, acund: { step: 0, base: cfg.recoveryBase } };
     state.stake = newStakeState();
+    state.mstake = newMStake();
+    state.spam = { tiles: [], spent: 0 };
+    state.m148 = { step: 0, base: cfg.mBaseBet, picks: [] };
     state.lossRun = 0;
   }
 
@@ -627,7 +713,13 @@
 
   function validate() {
     if (isMines()) {
-      if (!minesPicks().length) return 'Choose at least one tile';
+      if (cfg.mStrat === 'spam') {
+        if (!(cfg.mTarget > 0)) return 'Set a target profit';
+        if (!isSim() && !(cfg.stopLoss > 0)) return 'Set a stop-loss before betting real money';
+        return '';
+      }
+      if (usesPick() && !minesPicks().length) return 'Choose at least one tile';
+      if (cfg.mStrat === 'stake' && !cfg.mStakeRules.length) return 'Add at least one rule';
       if (cfg.mBaseBet < 0) return 'Base bet cannot be negative';
       if (isSim()) { if (!state.running && cfg.mBaseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance'; }
       else if (cfg.mBaseBet > 0 && !(cfg.stopLoss > 0)) return 'Set a stop-loss before betting real money';
@@ -688,6 +780,14 @@
     exportRows.push([sess.bets, new Date().toISOString(), cfg.mode, stratLabel(), bet.cond, bet.target,
       r.amount, r.mult, net, sess.profit]);
     if (exportRows.length > EXPORT_LIMIT) exportRows.splice(0, exportRows.length - EXPORT_LIMIT);
+    expDirty = true; saveExports(false);
+
+    // Max roll number counts down in its box (keeps the remaining count after the run).
+    if (state.limited && cfg.maxBets > 0) {
+      cfg.maxBets = Math.max(0, cfg.maxBets - 1);
+      $('maxBets').value = cfg.maxBets;
+      if (cfg.maxBets === 0 || sessDirty === 0) saveCfg();
+    }
 
     logBet(r, net);
   }
@@ -702,7 +802,7 @@
     try {
       while (state.running) {
         if (state.active > workerCount()) break; // speed lowered: extra workers leave
-        if (cfg.maxBets > 0 && state.bets + state.inflight >= cfg.maxBets) { stop('max roll number reached'); break; }
+        if (state.limited && cfg.maxBets - state.inflight <= 0) { stop('max roll number reached'); break; }
 
         // Change seed between bets, once nothing is in flight.
         if (state.seedPending) {
@@ -711,16 +811,27 @@
           continue;
         }
 
-        // Mines heatmap: 50 background games at Rp 0 to fill the heatmap (not counted anywhere else).
-        if (isMines() && cfg.mPick === 'heatmap') {
-          if (heat.games === 0 && state.preheat === 0) {
-            state.preheat = PREHEAT;
-            log(`Pre-heat started (${PREHEAT} games at Rp 0)`, 'info');
-            render();
+        // Mines background games at Rp 0 (not counted anywhere else):
+        //  - pre-heat: fill the heatmap when you pick tiles by heatmap
+        //  - Mines 1.48x: wait until exactly 3 tiles share the highest score
+        if (isMines()) {
+          let bg = null;
+          if (usesPick() && cfg.mPick === 'heatmap') {
+            if (heat.games === 0 && state.preheat === 0) {
+              state.preheat = PREHEAT;
+              log(`Pre-heat started (${PREHEAT} games at Rp 0)`, 'info');
+              render();
+            }
+            if (state.preheat > 0) bg = { kind: 'preheat', fields: previewPicks() };
+          } else if (cfg.mStrat === 'm148' && !state.m148.picks.length) {
+            const g = topGroup();
+            if (heat.games > 0 && g.tiles.length < 3) { resetHeat(); continue; } // skipped past 3: start again
+            if (heat.games > 0 && g.tiles.length === 3) {
+              state.m148.picks = shuffle(g.tiles).slice(0, M148_STEPS[state.m148.step].tiles).sort((a, b) => a - b);
+            } else bg = { kind: 'wait', fields: [Math.floor(Math.random() * TILES)] };
           }
-          if (state.preheat > 0) {
-            const fields = previewPicks();
-            const pb = { game: 'mines', gen: state.heatGen, amount: 0, fields, mines: minesN(), mult: minesMult(minesN(), fields.length) };
+          if (bg) {
+            const pb = minesBet(0, bg.fields);
             let pr = null, perr = '';
             state.inflight++;
             try { pr = await placeBet(pb); } catch (e) { perr = e.message || String(e); }
@@ -733,9 +844,9 @@
             }
             if (pb.gen === state.heatGen) {
               updateHeat(pr, pb);
-              if (state.preheat > 0 && --state.preheat === 0) log('Pre-heat done', 'info');
+              if (bg.kind === 'preheat' && state.preheat > 0 && --state.preheat === 0) log('Pre-heat done', 'info');
             }
-            renderGrid(pr.won ? [] : pr.hits, fields);
+            renderGrid([], bg.kind === 'preheat' ? bg.fields : undefined);
             render();
             continue;
           }
@@ -826,11 +937,15 @@
     Object.assign(state, {
       running: true, inflight: 0, bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
       simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0, rollsSinceSeed: 0, preheat: 0,
+      limited: cfg.maxBets > 0,
     });
     restartProgression();
     keepAwake(true);
 
-    const what = isMines() ? `Mines, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles` : `${minesPicks().length} tiles`}`
+    const what = isMines()
+      ? (cfg.mStrat === 'spam' ? `Mines Acund Spam, ${minesN()} mines, target ${idr(cfg.mTarget)}`
+        : cfg.mStrat === 'm148' ? `Mines 1.48x, ${minesN()} mines, base ${idr(cfg.mBaseBet)}`
+        : `Mines ${mStratLabel()}, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles` : `${minesPicks().length} tiles`}`)
       : isWager() ? `Acund Wager mode (${idr(cfg.wagerBet)} at 99%)`
       : isAcund() ? 'Acund 1.48x'
       : isStake() ? `Stake strategy${cfg.stakeName ? ' "' + cfg.stakeName + '"' : ''} (${cfg.stakeRules.length} rules)`
@@ -843,8 +958,10 @@
     await done;
 
     stop();
-    if (isSim()) { cfg.simBalance = state.simBalance; saveCfg(); }
+    if (isSim()) cfg.simBalance = state.simBalance;
+    saveCfg();
     saveSess();
+    saveExports(true);
     if (!isSim()) refreshBalance();
     writeForm();
     render();
@@ -860,14 +977,16 @@
     ['simBalance', 'Set sim balance (IDR)', 'number', null, { mode: 'sim' }],
     ['currency', 'Wallet', 'select', WALLETS],
     ['rateInfo', 'Rate', 'info', null, { wallet: 'crypto' }],
+    ['mStrat', 'Strategy', 'select', MINES_STRATS, { game: 'mines' }],
     ['mMines', 'Mines', 'select', Array.from({ length: 24 }, (_, i) => String(i + 1)), { game: 'mines' }],
-    ['mBaseBet', 'Base bet (IDR)', 'number', null, { game: 'mines' }],
-    ['mOnWin', 'On win', 'select', ['reset', 'increase'], { game: 'mines' }],
-    ['mOnWinPct', '↳ increase by %', 'number', null, { game: 'mines' }],
-    ['mOnLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'mines' }],
-    ['mOnLossPct', '↳ increase by %', 'number', null, { game: 'mines' }],
-    ['mPick', 'Tile pick', 'select', [['manual', 'Manual'], ['heatmap', 'Heatmap']], { game: 'mines' }],
-    ['mHeatN', 'Heatmap tiles', 'number', null, { game: 'mines', pick: 'heatmap' }],
+    ['mTarget', 'Target profit (IDR)', 'number', null, { game: 'mines', mstrat: 'spam' }],
+    ['mBaseBet', 'Base bet (IDR)', 'number', null, { game: 'mines', mstrat: 'custom m148 stake' }],
+    ['mOnWin', 'On win', 'select', ['reset', 'increase'], { game: 'mines', mstrat: 'custom' }],
+    ['mOnWinPct', '↳ increase by %', 'number', null, { game: 'mines', mstrat: 'custom' }],
+    ['mOnLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'mines', mstrat: 'custom' }],
+    ['mOnLossPct', '↳ increase by %', 'number', null, { game: 'mines', mstrat: 'custom' }],
+    ['mPick', 'Tile pick', 'select', [['manual', 'Manual'], ['heatmap', 'Heatmap']], { game: 'mines', mstrat: 'custom stake' }],
+    ['mHeatN', 'Heatmap tiles', 'number', null, { game: 'mines', pick: 'heatmap', mstrat: 'custom stake' }],
     ['minesgrid', '', 'minesgrid', null, { game: 'mines' }],
     ['strategy', 'Strategy', 'select', STRATEGIES, { game: 'dice' }],
     ['baseBet', 'Base bet (IDR)', 'number', null, { game: 'dice', strat: 'custom acund stake' }],
@@ -883,7 +1002,7 @@
     ['onWinPct', '↳ increase by %', 'number', null, { game: 'dice', strat: 'custom' }],
     ['onLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'dice', strat: 'custom' }],
     ['onLossPct', '↳ increase by %', 'number', null, { game: 'dice', strat: 'custom' }],
-    ['builder', '', 'builder', null, { game: 'dice', strat: 'stake' }],
+    ['builder', '', 'builder', null, { builder: true }],
     ['stopProfit', 'Stop at profit (IDR, 0 = off)', 'number'],
     ['stopLoss', 'Stop-loss (IDR)', 'number'],
     ['trailingStop', 'Trailing stop (IDR, 0 = off)', 'number'],
@@ -894,6 +1013,7 @@
   ];
   const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid'].includes(f[2]));
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
+  // The builder (Stake Original Strategy) shows for Dice or Mines when that game's strategy is "stake".
 
   GM_addStyle(`
     #dab-panel{position:fixed;right:10px;bottom:10px;z-index:2147483647;width:min(330px,94vw);
@@ -992,7 +1112,8 @@
     #dab-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
     .dab-tile2{aspect-ratio:1;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;
       font-size:13px;color:#05080a;cursor:pointer;border:2px solid transparent;user-select:none;transition:background .2s}
-    .dab-tile2.sel{border-color:#b56cff;box-shadow:0 0 0 2px #b56cff}
+    .dab-tile2.sel{border:4px solid #b56cff;box-shadow:0 0 0 2px #e6ccff,0 0 12px 3px rgba(181,108,255,.85)}
+    .dab-mclear{width:100%;margin-top:6px;height:26px;border-radius:4px;border:1px solid #b56cff;background:transparent;color:#d9b8ff;font-size:12px;cursor:pointer}
     .dab-tile2.hit{background:#ed4163 !important;color:#fff;animation:dabflash .7s ease-out}
     .dab-tile2.locked{cursor:default}
     @keyframes dabflash{0%{transform:scale(1.12)}100%{transform:scale(1)}}
@@ -1009,12 +1130,13 @@
   };
 
   function fieldHtml([key, label, type, opts, show]) {
-    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}" data-game="${(show && show.game) || ''}" data-pick="${(show && show.pick) || ''}"`;
+    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}" data-game="${(show && show.game) || ''}" data-pick="${(show && show.pick) || ''}" data-mstrat="${(show && show.mstrat) || ''}" data-builder="${show && show.builder ? '1' : ''}"`;
     if (type === 'minesgrid') {
       return `<div class="dab-row dab-minesbox" ${attrs}>
         <div class="dab-mhead"><span id="dab-mhint">Tap tiles to choose</span><span id="dab-mgames"></span></div>
         <div id="dab-grid">${Array.from({ length: TILES }, (_, i) => `<div class="dab-tile2" data-t="${i}"></div>`).join('')}</div>
         <div class="dab-mpay"><span id="dab-msel"></span><span id="dab-mpayout"></span></div>
+        <button id="dab-mclear" class="dab-mclear">Clear selection</button>
       </div>`;
     }
     if (type === 'builder') {
@@ -1094,7 +1216,7 @@
 
   function writeForm() {
     for (const [key, , type] of INPUTS) setField(key, type, cfg[key]);
-    $('sname').value = cfg.stakeName || '';
+    $('sname').value = cfg[NK()] || '';
     renderSaved();
     renderRules();
     updateMultiplier();
@@ -1109,7 +1231,7 @@
     }
     cfg.target = round4(cfg.target); // target is the source of truth; chance follows it
     cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
-    cfg.stakeName = $('sname').value.trim();
+    cfg[NK()] = $('sname').value.trim();
   }
 
   function syncFrom(key) {
@@ -1156,12 +1278,16 @@
     const sv = $('strategy').value;
     const strat = sv === 'acund148' ? 'acund' : sv;
     const wallet = $('currency').value === 'idr' ? 'idr' : 'crypto';
-    const game = cfg.game, pick = $('mPick').value;
+    const game = cfg.game, pick = $('mPick').value, mstrat = $('mStrat').value;
     panel.querySelectorAll('.dab-row').forEach((row) => {
       const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet, g = row.dataset.game, pk = row.dataset.pick;
-      row.style.display = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) &&
-        (!g || g === game) && (!pk || pk === pick) ? '' : 'none';
+      const ms = row.dataset.mstrat;
+      let show = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) &&
+        (!g || g === game) && (!pk || pk === pick) && (!ms || ms.split(' ').includes(mstrat));
+      if (row.dataset.builder) show = (game === 'dice' && strat === 'stake') || (game === 'mines' && mstrat === 'stake');
+      row.style.display = show ? '' : 'none';
     });
+    $('mclear').style.display = (mstrat === 'custom' || mstrat === 'stake') && pick === 'manual' ? '' : 'none';
     $('tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.game === game));
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
@@ -1195,12 +1321,19 @@
     if (state.startedAt && state.stake) {
       const b = planNext();
       next = b.game === 'mines'
-        ? `${idr(b.amount)}, ${b.fields.length} tiles @${xMult(b.mult)}`
+        ? (b.waiting ? `${idr(b.amount)}, ${b.wantTiles} tile${b.wantTiles > 1 ? 's' : ''} (step ${b.step}) when 3 tiles tie`
+          : `${idr(b.amount)}, ${b.fields.length} tiles @${xMult(b.mult)}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '') +
+            (b.ladder ? `, spent ${idr(state.spam.spent)}` : ''))
         : `${idr(b.amount)} @${xMult(b.mult)} ${b.cond === 'above' ? 'over' : 'under'}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
     }
     let status = '';
     if (state.running && state.preheat > 0)
       status = `<span class="full" style="color:#54a0ff">Pre-heating ${PREHEAT - state.preheat}/${PREHEAT}</span>`;
+    else if (state.running && isMines() && cfg.mStrat === 'm148' && !state.m148.picks.length) {
+      const g = topGroup();
+      status = `<span class="full" style="color:#54a0ff">Waiting: ${g.tiles.length} tiles tied at ${g.max}</span>`;
+    } else if (isMines() && cfg.mStrat === 'spam' && state.startedAt)
+      status = `<span class="full" style="color:#54a0ff">Ladder: ${state.spam.tiles.length} tiles, spent ${idr(state.spam.spent)}</span>`;
     if (!status && !isMines() && isWager()) {
       const w = state.wager;
       status = w.recovering && w.bonus && w.loss <= 0
@@ -1264,9 +1397,9 @@
 
   function renderSaved() {
     const sel = $('saved');
-    const names = Object.keys(strats).sort((a, b) => a.localeCompare(b));
+    const names = Object.keys(S()).sort((a, b) => a.localeCompare(b));
     sel.innerHTML = `<option value="">— not saved —</option>` + names.map((n) => optionHtml([n, n])).join('');
-    sel.value = strats[cfg.stakeName] ? cfg.stakeName : '';
+    sel.value = S()[cfg[NK()]] ? cfg[NK()] : '';
   }
 
   function ruleHtml(rule, i) {
@@ -1281,14 +1414,14 @@
           ${profit ? `<input data-f="amt" type="number" step="any" value="${esc(rule.amt)}" title="IDR">`
                    : `<input data-f="n" type="number" step="1" min="1" value="${esc(rule.n)}">${sel('of', BET_TYPES, rule.of)}`}
           <span class="dab-rdel" data-del="${i}" title="Delete rule">✕</span></div>
-        <div class="dab-rline"><b>Do</b>${sel('act', ACTIONS, rule.act)}
+        <div class="dab-rline"><b>Do</b>${sel('act', curActions(), rule.act)}
           ${noVal ? '' : `<input data-f="val" type="number" step="any" value="${esc(rule.val)}">`}</div>
       </div></div>`;
   }
 
   function renderRules() {
-    $('rules').innerHTML = cfg.stakeRules.length
-      ? cfg.stakeRules.map(ruleHtml).join('')
+    $('rules').innerHTML = cfg[RK()].length
+      ? cfg[RK()].map(ruleHtml).join('')
       : `<div style="color:#7a8ea0;padding:6px 2px">No rules yet. Tap "+ Add rule".</div>`;
   }
 
@@ -1301,7 +1434,7 @@
   $('rules').addEventListener('input', (e) => {
     const f = e.target.dataset.f, card = e.target.closest('.dab-rule');
     if (!f || !card) return;
-    const rule = cfg.stakeRules[+card.dataset.i];
+    const rule = cfg[RK()][+card.dataset.i];
     const v = e.target.value;
     const reshape = (f === 'on' && PROFIT_TRIGGERS.includes(v) !== PROFIT_TRIGGERS.includes(rule.on)) ||
                     (f === 'act' && NO_VALUE_ACTIONS.includes(v) !== NO_VALUE_ACTIONS.includes(rule.act));
@@ -1311,7 +1444,7 @@
   $('rules').addEventListener('click', (e) => {
     const d = e.target.dataset.del;
     if (d == null) return;
-    cfg.stakeRules.splice(+d, 1);
+    cfg[RK()].splice(+d, 1);
     rulesChanged(true);
   });
 
@@ -1338,18 +1471,18 @@
   const endRuleDrag = (e) => {
     if (!ruleDrag || e.pointerId !== ruleDrag.id) return;
     ruleDrag.card.classList.remove('dragging');
-    const order = [...$('rules').querySelectorAll('.dab-rule')].map((c) => cfg.stakeRules[+c.dataset.i]);
+    const order = [...$('rules').querySelectorAll('.dab-rule')].map((c) => cfg[RK()][+c.dataset.i]);
     ruleDrag = null;
-    cfg.stakeRules = order;
+    cfg[RK()] = order;
     rulesChanged(true);
   };
   $('rules').addEventListener('pointerup', endRuleDrag);
   $('rules').addEventListener('pointercancel', endRuleDrag);
 
   function uniqueName(name) {
-    if (!strats[name]) return name;
+    if (!S()[name]) return name;
     let i = 2;
-    while (strats[`${name} (${i})`]) i++;
+    while (S()[`${name} (${i})`]) i++;
     return `${name} (${i})`;
   }
 
@@ -1359,18 +1492,18 @@
     return {
       on: pick(r && r.on, TRIGGERS, base.on), n: Math.max(1, Math.floor(Number(r && r.n) || 1)),
       of: pick(r && r.of, BET_TYPES, base.of), amt: Number(r && r.amt) || 0,
-      act: pick(r && r.act, ACTIONS, base.act), val: Number(r && r.val) || 0,
+      act: pick(r && r.act, curActions(), base.act), val: Number(r && r.val) || 0,
     };
   }
 
   function loadStrategy(name) {
-    if (!strats[name]) return;
-    cfg.stakeName = name;
-    cfg.stakeRules = strats[name].rules.map(cleanRule);
+    if (!S()[name]) return;
+    cfg[NK()] = name;
+    cfg[RK()] = S()[name].rules.map(cleanRule);
     $('sname').value = name;
     saveCfg();
     renderRules();
-    if (state.running && isStake()) { state.stake = newStakeState(); log(`Loaded "${name}": restart from base bet`, 'info'); }
+    if (state.running && (cfg.game === 'mines' ? cfg.mStrat === 'stake' : isStake())) { if (cfg.game === 'mines') state.mstake = newMStake(); else state.stake = newStakeState(); log(`Loaded "${name}": restart from base bet`, 'info'); }
   }
 
   let deleteArmed = null;
@@ -1378,16 +1511,16 @@
     const b = e.target.dataset && e.target.dataset.b;
     if (!b) return;
     const name = $('sname').value.trim();
-    if (b === 'add') { cfg.stakeRules.push(NEW_RULE()); rulesChanged(true); }
+    if (b === 'add') { cfg[RK()].push(NEW_RULE()); rulesChanged(true); }
     if (b === 'save') {
       if (!name) { log('Type a name for the strategy first', 'err'); return; }
-      strats[name] = { rules: cfg.stakeRules.map(cleanRule) };
-      cfg.stakeName = name;
+      S()[name] = { rules: cfg[RK()].map(cleanRule) };
+      cfg[NK()] = name;
       saveStrats(); saveCfg(); renderSaved();
       log(`Strategy "${name}" saved`, 'info');
     }
     if (b === 'new') {
-      cfg.stakeName = ''; cfg.stakeRules = [NEW_RULE()];
+      cfg[NK()] = ''; cfg[RK()] = [NEW_RULE()];
       $('sname').value = ''; saveCfg(); renderSaved(); renderRules();
     }
     if (b === 'delete') {
@@ -1398,13 +1531,13 @@
         setTimeout(() => { deleteArmed = null; e.target.textContent = 'Delete'; }, 3000);
         return;
       }
-      delete strats[sel]; deleteArmed = null; e.target.textContent = 'Delete';
+      delete S()[sel]; deleteArmed = null; e.target.textContent = 'Delete';
       saveStrats(); renderSaved();
       log(`Strategy "${sel}" deleted`, 'info');
     }
     if (b === 'export') {
       const label = name || 'Strategy';
-      const text = JSON.stringify({ app: 'originals-elevated', v: 1, name: label, rules: cfg.stakeRules.map(cleanRule) }, null, 1);
+      const text = JSON.stringify({ app: 'originals-elevated', v: 1, game: cfg.game, name: label, rules: cfg[RK()].map(cleanRule) }, null, 1);
       download(fileSafe(label) + '.json', text, 'application/json');
       if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
       log(`Strategy "${label}" exported (file + clipboard)`, 'info');
@@ -1414,12 +1547,13 @@
     if (b === 'doimport') {
       let data;
       try { data = JSON.parse($('imptext').value); } catch (err) { log('Import: not a valid strategy', 'err'); return; }
+      if (data.game && data.game !== cfg.game) { log(`Import: this strategy is for ${data.game === 'mines' ? 'Mines' : 'Dice'}. Open that tab to import it.`, 'err'); return; }
       const list = Array.isArray(data.strategies) ? data.strategies : [data];
       let last = '';
       for (const s of list) {
         if (!s || !Array.isArray(s.rules)) continue;
         last = uniqueName(String(s.name || 'Imported').trim() || 'Imported');
-        strats[last] = { rules: s.rules.map(cleanRule) };
+        S()[last] = { rules: s.rules.map(cleanRule) };
       }
       if (!last) { log('Import: no rules found', 'err'); return; }
       saveStrats(); renderSaved(); loadStrategy(last); renderSaved();
@@ -1435,7 +1569,7 @@
     rd.readAsText(f);
   });
   $('saved').addEventListener('change', (e) => { e.stopPropagation(); if (e.target.value) { loadStrategy(e.target.value); renderSaved(); } });
-  $('sname').addEventListener('change', (e) => { e.stopPropagation(); cfg.stakeName = e.target.value.trim(); saveCfg(); });
+  $('sname').addEventListener('change', (e) => { e.stopPropagation(); cfg[NK()] = e.target.value.trim(); saveCfg(); });
 
   /* ---------- Mines grid: bomb counts as a heatmap, chosen tiles outlined ---------- */
 
@@ -1456,7 +1590,8 @@
   }
 
   function renderGrid(hits = [], played = null) {
-    const picks = played || (cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
+    const picks = played || (cfg.mStrat === 'spam' ? state.spam.tiles : cfg.mStrat === 'm148' ? state.m148.picks
+      : cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
     $('grid').querySelectorAll('.dab-tile2').forEach((el) => {
       const i = +el.dataset.t;
       const [bg, fg] = heatStyle(i);
@@ -1464,12 +1599,13 @@
       el.style.color = fg;
       el.textContent = heat.since[i];
       el.classList.toggle('sel', picks.includes(i));
-      el.classList.toggle('locked', cfg.mPick === 'heatmap');
+      el.classList.toggle('locked', !usesPick() || cfg.mPick === 'heatmap');
       if (hits.includes(i)) { el.classList.remove('hit'); void el.offsetWidth; el.classList.add('hit'); setTimeout(() => el.classList.remove('hit'), 900); }
     });
     const k = picks.length, m = minesN();
     $('mgames').textContent = `${num(heat.games, 0)} games`;
-    $('mhint').textContent = cfg.mPick === 'heatmap' ? `Picks ${k} longest without bomb` : 'Tap tiles to choose';
+    $('mhint').textContent = cfg.mStrat === 'spam' ? 'Ladder tiles (random)' : cfg.mStrat === 'm148' ? 'Bets when 3 tiles tie'
+      : cfg.mPick === 'heatmap' ? `Picks ${k} longest without bomb` : 'Tap tiles to choose';
     $('msel').textContent = k ? `${k} tiles chosen` : 'No tiles chosen';
     $('mpayout').textContent = k && k <= TILES - m ? `${xMult(minesMult(m, k))} · ${num(minesChance(m, k) * 100, 1)}% chance` : '–';
   }
@@ -1558,7 +1694,7 @@
 
   $('grid').addEventListener('click', (e) => {
     const el = e.target.closest('.dab-tile2');
-    if (!el || cfg.mPick !== 'manual') return;
+    if (!el || !usesPick() || cfg.mPick !== 'manual') return;
     const i = +el.dataset.t;
     const set = new Set(cfg.mSelected);
     if (set.has(i)) set.delete(i);
@@ -1569,6 +1705,15 @@
     renderGrid();
   });
 
+  $('mclear').addEventListener('click', () => {
+    if (state.running) stop('selection cleared'); // stop first, then clear
+    cfg.mSelected = [];
+    saveCfg();
+    state.lastPicks = [];
+    renderGrid();
+    if (!state.running) log('Selection cleared', 'info');
+  });
+
   function switchGame(game, why) {
     if (state.running || game === cfg.game) return;
     saveSess();
@@ -1576,6 +1721,9 @@
     saveCfg();
     sess = sessions[game];
     exportRows = exportsByGame[game];
+    $('sname').value = cfg[NK()] || '';
+    renderSaved();
+    renderRules();
     updateVisibility();
     updateConversions();
     renderGrid();
@@ -1618,7 +1766,12 @@
     saveCfg();
     updateVisibility();
     if (/^dab-m(Pick|HeatN|Mines)/.test(id)) { state.lastPicks = []; renderGrid(); }
-    if (id === 'dab-mBaseBet' && state.running && isMines()) state.mBet = cfg.mBaseBet;
+    if (state.running && isMines() && (id === 'dab-mBaseBet' || id === 'dab-mStrat' || id === 'dab-mMines')) {
+      restartProgression(); renderGrid();
+      log(id === 'dab-mStrat' ? `Changed to ${mStratLabel()}: starting fresh` : `Changed: restart from base ${idr(cfg.mBaseBet)}`, 'info');
+    }
+    if (id === 'dab-mStrat') renderGrid();
+    if (id === 'dab-maxBets') state.limited = cfg.maxBets > 0;
 
     if (cfg.currency !== prev.currency) { state.balance = null; refreshRate(); refreshBalance(); }
 
@@ -1644,6 +1797,7 @@
     sess = NEW_SESSION();
     sessions[cfg.game] = sess;
     exportsByGame[cfg.game] = exportRows = [];
+    expDirty = true; saveExports(true);
     if (isMines()) resetHeat();
     saveSess();
     graphHover = null;
@@ -1659,7 +1813,7 @@
       `bets,${sess.bets}`, `wins,${sess.wins}`, `losses,${sess.losses}`, `wagered_idr,${sess.wagered}`,
       `profit_idr,${sess.profit}`, `longest_win_streak,${sess.maxWin}`, `longest_lose_streak,${sess.maxLose}`,
       `highest_profit_idr,${sess.peak}`, `lowest_loss_idr,${sess.trough}`);
-    if (exportRows.length < sess.bets) lines.push(`note,"Only bets since the page was last opened are listed (${exportRows.length} of ${sess.bets})"`);
+    if (exportRows.length < sess.bets) lines.push(`note,"Only the last ${exportRows.length} of ${sess.bets} bets are listed"`);
     const d = new Date(), pad = (n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}`;
     download(`Originals Elevated ${isMines() ? 'Mines' : 'Dice'} session ${stamp}.csv`, lines.join('\n'), 'text/csv');
@@ -1732,6 +1886,7 @@
   if (savedPos) placePanel(savedPos.left, savedPos.top);
 
   state.stake = newStakeState();
+  state.mstake = newMStake();
   writeForm();
   renderGrid();
   render();
