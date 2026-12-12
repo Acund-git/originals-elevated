@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.16.0
+// @version      0.17.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -24,6 +24,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.17.0';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -95,7 +96,7 @@
   const NO_VALUE_ACTIONS = ['switch', 'resetBet', 'resetChance', 'stop'];
   const DICE_ONLY_ACTIONS = ['incChancePct', 'decChancePct', 'addChance', 'subChance', 'setChance', 'switch', 'resetChance'];
   const MINES_ACTIONS = ACTIONS.filter((a) => !DICE_ONLY_ACTIONS.includes(a[0]));
-  const MINES_STRATS = [['custom', 'Custom'], ['spam', 'Acund Spam'], ['m148', 'Mines 1.48x'], ['live', 'Live-Cooking'], ['stake', 'Stake Original Strategy']];
+  const MINES_STRATS = [['custom', 'Custom'], ['spam', 'Mines Ladder'], ['m148', 'Mines 1.48x'], ['live', 'Live-Cooking'], ['stake', 'Stake Original Strategy']];
   const LIVE_MIN_SCORE = 6; // Live-Cooking: only tiles this long without a bomb can be picked
   const M148_STEPS = [{ factor: 1, tiles: 3 }, { factor: 1.5, tiles: 2 }, { factor: 2, tiles: 1 }];
   const NEW_RULE = () => ({ on: 'every', n: 1, of: 'losses', amt: 0, act: 'incBetPct', val: 100 });
@@ -136,7 +137,7 @@
     mHeatN: 5,            // heatmap: how many tiles
     mSelected: [6, 8, 12, 16, 18], // manual tiles (0–24)
     mStrat: 'custom',     // Mines strategy: 'custom', 'spam', 'm148' or 'stake'
-    mTarget: 1000,        // Acund Spam: target profit per win (IDR)
+    mTarget: 1000,        // Mines Ladder: target profit per win (IDR)
     mLiveMax: 8,          // Live-Cooking: max tiles you can pick
     mLive: [],            // Live-Cooking: tiles you picked
     mStakeName: '',       // Mines Stake Original Strategy
@@ -229,7 +230,7 @@
     bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
     customBet: 0, mBet: 0, acund: { step: 0, base: 0 }, lossRun: 0, lastPicks: [],
     preheat: 0, heatGen: 0, // Mines pre-heat games left; heat generation (changes on every heatmap reset)
-    spam: { tiles: [], spent: 0 },                 // Acund Spam ladder
+    spam: { tiles: [], spent: 0 },                 // Mines Ladder
     m148: { step: 0, base: 0, picks: [], shown: [] }, // Mines 1.48x (shown = last chosen tiles, kept outlined)
     mstake: null,                                  // Mines Stake Original Strategy
     limited: false,                                // Max roll number counting down
@@ -250,7 +251,7 @@
   const isIdr = () => cfg.currency === 'idr';
   const walletName = () => cfg.currency.toUpperCase();
   const mStratLabel = () => (MINES_STRATS.find((m) => m[0] === cfg.mStrat) || [0, cfg.mStrat])[1];
-  const stratLabel = () => (isMines() ? `Mines ${mStratLabel()}` : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
+  const stratLabel = () => (isMines() ? (/^Mines/.test(mStratLabel()) ? mStratLabel() : `Mines ${mStratLabel()}`) : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
   const usesPick = () => cfg.mStrat === 'custom' || cfg.mStrat === 'stake'; // strategies where you choose tiles
 
   /* ------------------------------------------------------------------ *
@@ -315,6 +316,28 @@
     }
     return gql(body);
   }
+  // Stake's public bet number comes from the recent-bets list; matched to our bets by their internal id.
+  const iidMap = {};
+  let iidState = 'unknown'; // 'unknown' | 'ok' | 'none'
+  const IID_QUERY = `query OEHouseBets { user { id houseBetList(limit: 50, offset: 0) { iid bet { ... on CasinoBet { id } } } } }`;
+  async function fetchBetNumbers() {
+    if (iidState === 'none') return;
+    try {
+      const d = await gql({ query: IID_QUERY });
+      const list = (d && d.user && d.user.houseBetList) || [];
+      for (const b of list) if (b && b.iid && b.bet && b.bet.id) iidMap[b.bet.id] = String(b.iid).replace(/^[a-z]+:/i, '');
+      iidState = 'ok';
+      let changed = false;
+      for (const g of ['dice', 'mines']) for (const row of exportsByGame[g]) {
+        if (row[10] && iidMap[row[10]]) { row[10] = iidMap[row[10]]; changed = true; }
+      }
+      if (changed) expDirty = true;
+    } catch (e) {
+      if (iidState === 'unknown') log("Stake bet numbers aren't available here; the CSV keeps Stake's internal bet ids", 'warn');
+      iidState = 'none';
+    }
+  }
+  setInterval(() => { if (state.running && !document.hidden) fetchBetNumbers(); }, 10000);
   const betIdOf = (x) => (x && x.iid ? String(x.iid).replace(/^[a-z]+:/i, '') : (x && x.id) || '');
   const fmtBetId = (id) => (/^\d+$/.test(id) ? Number(id).toLocaleString('en-US') : id);
 
@@ -559,7 +582,7 @@
 
   const shuffle = (a) => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
-  // Acund Spam: a new ladder plays every tile except as many random tiles as there are mines.
+  // Mines Ladder: a new ladder plays every tile except as many random tiles as there are mines.
   // `skip` = tiles with bombs in the last game (left out); without that data, leave out random tiles.
   function newLadder(skip) {
     const all = shuffle([...Array(TILES).keys()]); // random order: the first bomb in this order is the one "hit"
@@ -623,6 +646,8 @@
         }
         if (fresh) { // new ladder: heatmap back to 0, leave out the last game's bomb tiles
           renderGrid(r.won ? [] : r.hits, bet.fields);
+          if (state.stopAfterLadder) stop('ladder finished'); // stops before the next ladder's first bet (and resets if asked)
+          else if (state.resetAfterLadder) { state.resetAfterLadder = false; setTimeout(doReset, 0); }
           resetHeat();
           newLadder(lastBombs);
           renderGrid();
@@ -806,6 +831,8 @@
   function stop(reason) {
     const wasRunning = state.running;
     state.running = false;
+    state.stopAfterLadder = false;
+    if (state.resetAfterLadder) { state.resetAfterLadder = false; setTimeout(doReset, 0); }
     if (wasRunning) {
       keepAwake(false);
       keepAliveAudio(false);
@@ -1009,7 +1036,7 @@
     keepAwake(true);
 
     const what = isMines()
-      ? (cfg.mStrat === 'spam' ? `Mines Acund Spam, ${minesN()} mines, target ${idr(cfg.mTarget)}`
+      ? (cfg.mStrat === 'spam' ? `Mines Ladder, ${minesN()} mines, target ${idr(cfg.mTarget)}`
         : cfg.mStrat === 'live' ? `Mines Live-Cooking, ${minesN()} mines, ${idr(cfg.mBaseBet)} per game`
         : cfg.mStrat === 'm148' ? `Mines 1.48x, ${minesN()} mines, base ${idr(cfg.mBaseBet)}`
         : `Mines ${mStratLabel()}, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles` : `${minesPicks().length} tiles`}`)
@@ -1189,6 +1216,12 @@
     .dab-lbet b{font-size:15px;color:#fff}
     .dab-lstart{width:100%;margin-top:6px;height:44px;border:0;border-radius:6px;font-weight:700;font-size:15px;cursor:pointer;background:#1fff20;color:#05080a}
     .dab-lstart.stop{background:#ed4163;color:#fff}
+    .dab-by{font-size:10px;font-weight:400;color:#7a8ea0;margin-left:5px}
+    #dab-btn.wait,.dab-lstart.wait{background:#ff9f43;color:#05080a}
+    .dab-lbal{display:flex;justify-content:space-between;align-items:baseline;gap:6px;margin-top:8px;background:#0f212e;border-radius:6px;padding:5px 8px}
+    .dab-lbal span{color:#7a8ea0;font-size:11px}
+    .dab-lbal b{color:#fff;font-size:13px}
+    .dab-lbal .sim{color:#54a0ff}
     .dab-mclear{width:100%;margin-top:6px;height:26px;border-radius:4px;border:1px solid #b56cff;background:transparent;color:#d9b8ff;font-size:12px;cursor:pointer}
     .dab-tile2.hit{background:#ed4163 !important;color:#fff;animation:dabflash .7s ease-out}
     .dab-tile2.locked{cursor:default}
@@ -1212,6 +1245,7 @@
         <div class="dab-mhead"><span id="dab-mhint">Tap tiles to choose</span><span id="dab-mgames"></span></div>
         <div id="dab-grid">${Array.from({ length: TILES }, (_, i) => `<div class="dab-tile2" data-t="${i}"></div>`).join('')}</div>
         <div class="dab-mpay"><span id="dab-msel"></span><span id="dab-mpayout"></span></div>
+        <div id="dab-lbal" class="dab-lbal"><span>Balance <b id="dab-lbalv"></b></span><span id="dab-lsimw">Sim <b id="dab-lsimv" class="sim"></b></span></div>
         <div id="dab-livebar" class="dab-livebar">
           <button id="dab-lhalf" title="Halve the bet">½</button>
           <div class="dab-lbet"><span>Bet</span><b id="dab-lbetv"></b></div>
@@ -1254,7 +1288,7 @@
   panel.id = 'dab-panel';
   panel.innerHTML = `
     <div id="dab-head" title="Drag to move, tap to collapse">
-      <span><span style="color:#7a8ea0;margin-right:4px">⠿</span>Originals Elevated<span id="dab-modetag" class="dab-mode"></span></span>
+      <span><span style="color:#7a8ea0;margin-right:4px">⠿</span>Originals Elevated<span class="dab-by">by Acund - ${esc(VERSION)}</span><span id="dab-modetag" class="dab-mode"></span></span>
       <span id="dab-toggle">–</span></div>
     <div class="dab-body">
       <div id="dab-balbox"><div id="dab-balrow"><span>Balance</span><span id="dab-bal">…</span></div>
@@ -1353,6 +1387,9 @@
     const sim = modeNow() === 'simulation';
     $('simrow').style.display = sim ? '' : 'none';
     $('simbal').textContent = 'Sim: ' + idr(state.running ? state.simBalance : cfg.simBalance);
+    $('lbalv').textContent = txt;
+    $('lsimv').textContent = idr(state.running ? state.simBalance : cfg.simBalance);
+    $('lsimw').style.display = sim ? '' : 'none';
   }
 
   function updateVisibility() {
@@ -1371,6 +1408,7 @@
     });
     $('mclear').style.display = ((mstrat === 'custom' || mstrat === 'stake') && pick === 'manual') || mstrat === 'live' ? '' : 'none';
     $('livebar').style.display = mstrat === 'live' ? '' : 'none';
+    $('lbal').style.display = mstrat === 'live' ? '' : 'none';
     $('lstart').style.display = mstrat === 'live' ? '' : 'none';
     $('tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.game === game));
     const tag = $('modetag');
@@ -1394,8 +1432,12 @@
     const btn = $('btn');
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
+    if (state.running && state.stopAfterLadder) btn.textContent = 'Stopping after ladder…';
+    btn.classList.toggle('wait', !!(state.running && state.stopAfterLadder));
     $('lstart').textContent = btn.textContent;
     $('lstart').classList.toggle('stop', state.running);
+    $('lstart').classList.toggle('wait', !!(state.running && state.stopAfterLadder));
+    $('reset').textContent = state.resetAfterLadder ? 'Reset after ladder…' : '↻ Reset';
     $('lbetv').textContent = idr(cfg.mBaseBet);
     for (const [key, , type] of INPUTS) setDisabled(key, type, state.running && LOCKED_WHILE_RUNNING.includes(key));
     $('tabs').querySelectorAll('button').forEach((b) => { b.disabled = state.running; });
@@ -1779,8 +1821,16 @@
 
   /* ---------- events ---------- */
 
+  // Mines Ladder in the middle of a ladder: STOP / Reset wait until it wins or runs out.
+  const ladderBusy = () => state.running && isMines() && cfg.mStrat === 'spam' && state.spam.spent > 0;
   function startStop() {
-    if (state.running) { stop('by user'); return; }
+    if (state.running && ladderBusy() && !state.stopAfterLadder) {
+      state.stopAfterLadder = true;
+      log('Stopping after this ladder (tap STOP again to stop now)', 'warn');
+      render();
+      return;
+    }
+    if (state.running) { stop(state.stopAfterLadder ? 'by user (right away)' : 'by user'); return; }
     keepAliveAudio(true); // must start inside the tap
     run();
   }
@@ -1914,6 +1964,13 @@
   });
 
   $('reset').addEventListener('click', () => {
+    if (ladderBusy()) {
+      if (!state.resetAfterLadder) { state.resetAfterLadder = true; log('Reset after this ladder finishes', 'info'); render(); }
+      return;
+    }
+    doReset();
+  });
+  function doReset() {
     sess = NEW_SESSION();
     sessions[cfg.game] = sess;
     maxBetAll = 0; GM_setValue('maxBetAll', 0);
@@ -1924,9 +1981,10 @@
     graphHover = null;
     log('Graph, records and stats reset', 'info');
     render();
-  });
+  }
 
-  $('export').addEventListener('click', () => {
+  $('export').addEventListener('click', async () => {
+    await fetchBetNumbers();
     const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', 'mines'];
     const cell = (v) => (typeof v === 'string' && /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const lines = [head.join(','), ...exportRows.map((r) => r.map(cell).join(','))];
