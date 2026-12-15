@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.21.1
+// @version      0.21.2
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.2';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -708,8 +708,7 @@
     if (CR.phase !== 'betting') return false;
     const now = Date.now();
     if (now - CR.openSeen < 2500) return true;           // Stake says the countdown is on
-    if (now - CR.wsStatusAt < 2500) return false;        // Stake sends status, but not "open" (yet)
-    return now - CR.endAt > GUESS_OPEN && now - CR.endAt < GUESS_CLOSE;
+    return now - CR.endAt > GUESS_OPEN && now - CR.endAt < GUESS_CLOSE; // otherwise try from 1,5 s after the crash (refusals are retried)
   }
   // Send the waiting bet once Stake opens the round; if refused, retry every second.
   async function crashTryBet() {
