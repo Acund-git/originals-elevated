@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.25.0
+// @version      0.25.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.25.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.25.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -1232,12 +1232,14 @@
     const pre = Math.max(0, Math.floor(cfg.hPre) || 0), per = Math.max(1, Math.floor(cfg.hStage) || 1);
     if (i < pre) return { amount: 0, stage: 0, inStage: i, len: pre };
     const j = i - pre, k = Math.floor(j / per);
-    // Stages 1–4 rise to the target bet; after that each bet is sized so a hit pays back the whole hunt.
-    const amount = k < 4 ? minBet(Math.round(cfg.hBet * (k + 1) / 4)) : huntBreakEven();
-    return { amount, stage: k + 1, inStage: j % per, len: per, be: k >= 4 };
+    // Stages 1–4 rise to the target bet, after that the target bet. Never less than break-even,
+    // so a hit anywhere pays back the whole hunt.
+    const fixed = minBet(Math.round(k < 4 ? cfg.hBet * (k + 1) / 4 : cfg.hBet));
+    const even = huntBreakEven();
+    return { amount: Math.max(fixed, even), stage: k + 1, inStage: j % per, len: per, be: k >= 4 || even > fixed };
   }
   function huntBreakEven() {
-    return minBet(Math.max(Math.round(cfg.hBet), Math.ceil(state.hunt.spent / Math.max(0.01, cfg.hTarget - 1))));
+    return minBet(Math.ceil(state.hunt.spent / Math.max(0.01, cfg.hTarget - 1)));
   }
   function limboPlan() {
     if (cfg.lStrat === 'hunt') {
@@ -1339,6 +1341,7 @@
         if (cfg.hNoStop === 'on') { // keep hunting: start over from the pre-roll
           state.hunt = { placed: 0, spent: 0, best: 0, hit: false, hits: (h.hits || 0) + 1 };
           log(`Payout hunt hit ${what}: hunt restarted`, 'info');
+          setTimeout(ensureWorkers, 0); // back to Max speed for the pre-roll
         } else stop(`payout hunt hit ${what}`);
       }
       return;
@@ -1502,7 +1505,9 @@
   function workerCount() {
     if (isCrash()) return 0; // Crash follows the rounds, no bet loop
     if (isLimbo()) {
-      if (cfg.lStrat === 'hunt') return MAX_PARALLEL; // Payout hunt: always Max
+      // Payout hunt: Max speed, but one bet at a time once bets are break-even sized,
+      // so no bet is left in flight when a hit lands.
+      if (cfg.lStrat === 'hunt') return huntStage(state.hunt.placed).be ? 1 : MAX_PARALLEL;
       if (cfg.lStrat === 'acund') return 1;
       return cfg.speed === 'max' && cfg.lOnWin === 'reset' && cfg.lOnLoss === 'reset' ? MAX_PARALLEL : 1;
     }
