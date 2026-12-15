@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.22.0
+// @version      0.23.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.22.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -250,7 +250,14 @@
   if (!LIMBO_STRATS.some((m) => m[0] === cfg.lStrat)) cfg.lStrat = 'custom';
   if (!CRASH_STRATS.some((m) => m[0] === cfg.cStrat)) cfg.cStrat = 'manual';
   cfg.mMines = String(cfg.mMines);
-  const saveCfg = () => GM_setValue('cfg', cfg);
+  // Simulation and Real each remember their own amounts (bets, targets, limits).
+  const AMOUNT_KEYS = ['baseBet', 'wagerBet', 'wagerLimit', 'recoveryTarget', 'mBaseBet', 'mTarget', 'lBaseBet', 'hBet',
+    'cBaseBet', 'cAmount', 'stopProfit', 'stopLoss', 'trailingStop', 'maxBet'];
+  const amtKey = (mode) => (mode === 'real' ? 'amtReal' : 'amtSim');
+  const amountsNow = () => Object.fromEntries(AMOUNT_KEYS.map((k) => [k, cfg[k]]));
+  if (!cfg.amtSim || typeof cfg.amtSim !== 'object') cfg.amtSim = amountsNow();
+  if (!cfg.amtReal || typeof cfg.amtReal !== 'object') cfg.amtReal = amountsNow();
+  const saveCfg = () => { cfg[amtKey(cfg.mode)] = amountsNow(); GM_setValue('cfg', cfg); };
 
   // Saved Stake Original Strategies, one list per game: { name: { rules } }
   const stratsByGame = { dice: GM_getValue('strats', {}), mines: GM_getValue('stratsMines', {}) };
@@ -588,7 +595,7 @@
     phase: 'unknown', mult: 1, runAt: 0, endAt: 0, lastId: null, hist: [],
     live: null,      // your bet that Stake accepted (current or next round)
     want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
-    nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0,
+    nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0, roundNo: 0,
     sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
   // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
@@ -658,7 +665,7 @@
       const s = e.status.toLowerCase();
       if (e.mult && e.mult >= 1 && isFinite(e.mult)) { CR.mult = e.mult; CR.wsMultAt = Date.now(); }
       if (s) CR.wsStatusAt = Date.now();
-      if (/progress|running|start(ed)?$|active|flying/.test(s) && CR.phase !== 'running') { CR.phase = 'running'; CR.runAt = Date.now(); }
+      if (/progress|running|start(ed)?$|active|flying/.test(s) && CR.phase !== 'running') { CR.phase = 'running'; CR.runAt = Date.now(); CR.roundNo++; }
       else if (/pending|starting|waiting|betting|countdown|idle/.test(s)) { CR.phase = 'betting'; CR.openSeen = Date.now(); }
       const ended = e.cp != null && isFinite(e.cp) && e.cp >= 1 && (!s || /complete|crash|end|finish|over|bust/.test(s) || (CR.phase === 'running' && e.cp <= CR.mult + 0.01));
       if (ended) { CR.lastWsEnd = Date.now(); onCrashEnd(e.cp, e.id); }
@@ -762,7 +769,7 @@
     L.settled = true;
     const mult = won ? at : 0;
     L.mult = mult; L.net = round2(L.amount * mult - L.amount);
-    CR.lastRes = { won, mult, net: L.net, step: L.step, point, at: Date.now() };
+    CR.lastRes = { won, mult, net: L.net, step: L.step, point, at: Date.now(), round: CR.roundNo };
     const r = { amount: L.amount, wallet: 0, payout: round2(L.amount * mult), mult, won, result: point, betId: '' };
     if (isSim()) {
       if (state.running) state.simBalance = round2(state.simBalance + r.payout);
@@ -846,7 +853,7 @@
       : 'Crash ready';
     $('csetup').textContent = setup;
     // No live round status from Stake: assume the round starts ~6 s after the last crash.
-    if (CR.phase === 'betting' && Date.now() - CR.wsStatusAt > 3000 && Date.now() - CR.endAt > 6000) { CR.phase = 'running'; CR.runAt = CR.endAt + 6000; }
+    if (CR.phase === 'betting' && Date.now() - CR.wsStatusAt > 3000 && Date.now() - CR.endAt > 6000) { CR.phase = 'running'; CR.runAt = CR.endAt + 6000; CR.roundNo++; }
     const running = CR.phase === 'running';
     const est = crashNow();
     const m = $('cmult');
@@ -855,14 +862,19 @@
     crashCheckAuto();
     crashTryBet();
     const L = CR.live, open = betOpen();
+    // Auto cashout passed on the running multiplier: show the win now (confirmed at the crash).
+    if (running && L && !L.settled && L.cashout > 0 && est >= L.cashout) L.autoPassed = true;
+    const done = L && !L.settled && (L.cashedAt || L.autoPassed); // out of this round, waiting for the crash to confirm
     const R = CR.lastRes;
-    // Result of this round: won during it, or (after the crash) won/lost at the crash.
-    const resNow = R && (running ? R.at >= CR.endAt && R.won : R.at > CR.prevEndAt); // after a crash: the round that just ended
-    const winTxt = R && R.won ? `<span style="color:#1fff20;font-weight:700">Cashed out at ${xMult(R.mult)} · WIN +${idr(R.net)}</span>` : '';
-    const lossTxt = R && !R.won ? `<span style="color:#ed4163;font-weight:700">LOSS ${signed(idr(R.net), R.net)}</span>` : '';
+    const win = (m, n) => `<span style="color:#1fff20;font-weight:700">Cashed out at ${xMult(m)} · WIN +${idr(n)}</span>`;
+    const loss = (n) => `<span style="color:#ed4163;font-weight:700">LOSS ${signed(idr(n), n)}</span>`;
+    // A result belongs to its round: shown during it and the countdown after, gone when the next round starts.
+    let res = '';
+    if (running && L && !L.settled && L.autoPassed) res = win(L.cashout, round2(L.amount * L.cashout - L.amount));
+    else if (R && R.round === CR.roundNo && (!running || R.won)) res = R.won ? win(R.mult, R.net) : loss(R.net);
     $('cstat').innerHTML = CR.phase === 'unknown' ? 'Waiting for the next round'
-      : running ? (resNow ? winTxt : L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
-      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (resNow ? ' · ' + (R.won ? winTxt : lossTxt) : '') + (L && !L.settled ? ' · your bet is in for the next round' : !resNow && open ? ' · taking bets' : '');
+      : running ? (res || (L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running'))
+      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (res ? ' · ' + res : '') + (L && !L.settled ? ' · your bet is in for the next round' : !res && open ? ' · taking bets' : '');
     if (R) {
       $('clast').style.display = '';
       $('clastl').textContent = (R.step ? `Step ${R.step} · ` : 'Last bet · ') + (R.won ? `cashed out ${xMult(R.mult)}` : `crashed ${R.point != null ? xMult(R.point) : ''}`);
@@ -871,9 +883,9 @@
     }
     $('cres').innerHTML = chipsHtml(CR.hist, 2);
     const btn = $('cbtn');
-    if (L && !L.settled && L.cashedAt && !CR.want) { btn.className = 'dab-cbtn'; btn.textContent = 'Bet (next round)'; } // cashed out: queue the next one
-    else if (L && !L.settled && running && !L.cashedAt) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
-    else if (L && !L.settled && !L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
+    if (done && !CR.want) { btn.className = 'dab-cbtn'; btn.textContent = 'Bet (next round)'; } // cashed out: queue the next one
+    else if (L && !L.settled && running && !done) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
+    else if (L && !L.settled && !done) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
     else if (CR.want && cfg.cStrat === 'manual') { btn.className = 'dab-cbtn wait'; btn.textContent = open ? 'Placing bet…' : 'Waiting for next round (tap to cancel)'; }
     else { btn.className = 'dab-cbtn'; btn.textContent = open ? 'Bet' : 'Bet (next round)'; }
     const amt = Number(cfg.cAmount) || 0, auto = Number(cfg.cAuto) || 0;
@@ -2783,7 +2795,15 @@
     if (!id.startsWith('dab-') || ['dab-saved', 'dab-sname', 'dab-impfile', 'dab-imptext'].includes(id)) return;
     const prev = { strategy: cfg.strategy, baseBet: cfg.baseBet, speed: cfg.speed, currency: cfg.currency,
       onWin: cfg.onWin, onLoss: cfg.onLoss, chance: cfg.chance, condition: cfg.condition };
+    const prevMode = cfg.mode;
     readForm();
+    if (cfg.mode !== prevMode) { // keep the old mode's amounts, bring back the new mode's
+      cfg[amtKey(prevMode)] = amountsNow();
+      Object.assign(cfg, cfg[amtKey(cfg.mode)] || {});
+      writeForm();
+      $('camt').value = cfg.cAmount;
+      log(`${cfg.mode === 'real' ? 'Real' : 'Simulation'}: using its own bet amounts and limits`, 'info');
+    }
     saveCfg();
     updateVisibility();
     if (/^dab-m(Pick|HeatN|Mines)/.test(id)) { state.lastPicks = []; renderGrid(); }
@@ -2876,8 +2896,9 @@
   $('cbtn').addEventListener('click', () => {
     readCrashInputs();
     const L = CR.live;
-    if (L && !L.settled && !L.cashedAt && CR.phase === 'running') return manualCashout();
-    if (L && !L.settled && !L.cashedAt) return; // already in for the next round
+    const out = L && (L.cashedAt || L.autoPassed);
+    if (L && !L.settled && !out && CR.phase === 'running') return manualCashout();
+    if (L && !L.settled && !out) return; // already in for the next round
     if (CR.want) { CR.want = null; return renderCrash(); } // cancel the waiting bet
     if (!isSim() && !crashTpl) return log('Place one Crash bet by hand on Stake first, so the script can learn it', 'warn');
     manualPlace(); // sent now if Stake is taking bets, otherwise at the next countdown
