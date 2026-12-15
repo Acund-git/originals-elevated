@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.23.2
+// @version      0.24.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.2';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.24.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -297,8 +297,9 @@
     GM_setValue(EXP_KEY, sharedExports);
     expDirty = false; expSavedAt = performance.now();
   }
-  window.addEventListener('pagehide', () => saveExports(true));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) saveExports(true); });
+  // Leaving or backgrounding the page: save everything now, so a reload never drops bets.
+  window.addEventListener('pagehide', () => { saveSess(); saveExports(true); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { saveSess(); saveExports(true); } });
 
   // Mines heatmap: games since each tile's last bomb (reset by Reset and by a seed change).
   const NEW_HEAT = () => ({ since: new Array(TILES).fill(0), bombed: new Array(TILES).fill(false), games: 0 });
@@ -797,6 +798,7 @@
       else { cfg.simBalance = round2(cfg.simBalance + r.payout); saveCfg(); }
     } else setTimeout(refreshBalance, 1500);
     record(r, { game: 'crash', cond: 'crash', target: L.cashout || 'manual', amount: L.amount, step: L.step });
+    saveSess(); expDirty = true; saveExports(true); // Crash is slow: save after every bet
     if (L.step) acundAdvance(state.cAcund, won, cfg.cBaseBet);
     if (state.running) {
       if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) stop('profit target reached');
@@ -1228,8 +1230,12 @@
     const pre = Math.max(0, Math.floor(cfg.hPre) || 0), per = Math.max(1, Math.floor(cfg.hStage) || 1);
     if (i < pre) return { amount: 0, stage: 0, inStage: i, len: pre };
     const j = i - pre, k = Math.floor(j / per);
-    const amount = k < 4 ? cfg.hBet * (k + 1) / 4 : cfg.hBet * Math.pow(1.5, k - 3);
-    return { amount: Math.round(amount), stage: k + 1, inStage: j % per, len: per }; // whole rupiah
+    // Stages 1–4 rise to the target bet; after that each bet is sized so a hit pays back the whole hunt.
+    const amount = k < 4 ? Math.round(cfg.hBet * (k + 1) / 4) : huntBreakEven();
+    return { amount, stage: k + 1, inStage: j % per, len: per, be: k >= 4 };
+  }
+  function huntBreakEven() {
+    return Math.max(Math.round(cfg.hBet), Math.ceil(state.hunt.spent / Math.max(0.01, cfg.hTarget - 1)));
   }
   function limboPlan() {
     if (cfg.lStrat === 'hunt') {
@@ -2378,13 +2384,13 @@
     const pre = Math.max(0, Math.floor(cfg.hPre) || 0);
     const steps = [];
     if (pre > 0) steps.push([0, 'Pre']);
-    const lastShown = Math.max(6, cur.stage + 1);
+    const lastShown = Math.max(5, cur.stage + 1);
     for (let k = 1; k <= lastShown && steps.length < 7; k++) {
-      const a = k <= 4 ? cfg.hBet * k / 4 : cfg.hBet * Math.pow(1.5, k - 4);
-      if (k >= cur.stage - 4) steps.push([k, num(Math.round(a), 0)]);
+      const label = k <= 4 ? num(Math.round(cfg.hBet * k / 4), 0) : k === cur.stage ? num(cur.amount, 0) : 'BE';
+      if (k >= cur.stage - 4) steps.push([k, label]);
     }
     $('hsteps').innerHTML = steps.map(([k, l]) => `<div class="${k < cur.stage ? 'done' : k === cur.stage ? 'now' : ''}">${l}</div>`).join('');
-    $('hstage').textContent = cur.stage === 0 ? 'Pre-roll · Rp 0' : `Stage ${cur.stage} · ${idr(cur.amount)}`;
+    $('hstage').textContent = cur.stage === 0 ? 'Pre-roll · Rp 0' : `Stage ${cur.stage} · ${idr(cur.amount)}${cur.be ? ' (break-even)' : ''}`;
     $('hcount').textContent = `${num(cur.inStage, 0)} / ${num(cur.len, 0)} bets`;
     $('hfill').style.width = Math.min(100, (cur.inStage / Math.max(1, cur.len)) * 100) + '%';
     $('hbets').textContent = num(h.placed, 0) + (pre ? ` (${num(Math.min(h.placed, pre), 0)} pre-roll)` : '');
