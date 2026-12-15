@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.19.0
+// @version      0.19.1
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -13,11 +13,57 @@
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      api.coingecko.com
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
   'use strict';
+
+  /* ------------------------------------------------------------------ *
+   * 0. EARLY CHAT WATCHER (runs as the page opens, before Stake's own code)
+   * Copies every request the page sends to a hand-off list, so the script can
+   * learn how Stake sends a chat message. The panel starts once the page is ready.
+   * ------------------------------------------------------------------ */
+  const PAGE = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+  const EARLY = { frames: [], handler: null };
+  function oeSeen(data, via, sock) {
+    if (typeof data !== 'string' || !/^\s*[[{]/.test(data)) return;
+    if (EARLY.handler) EARLY.handler(data, via, sock);
+    else if (EARLY.frames.length < 300) EARLY.frames.push([data, via, sock]);
+  }
+  try {
+    const of = PAGE.fetch;
+    if (of) PAGE.fetch = function (input, init) {
+      try {
+        if (init && typeof init.body === 'string') oeSeen(init.body, 'http');
+        else if (input && typeof input === 'object' && typeof input.clone === 'function' && input.method === 'POST') {
+          input.clone().text().then((t) => oeSeen(t, 'http')).catch(() => {});
+        }
+      } catch (e) { /* ignore */ }
+      return of.apply(this, arguments);
+    };
+    const XP = PAGE.XMLHttpRequest && PAGE.XMLHttpRequest.prototype;
+    if (XP) {
+      const os = XP.send;
+      XP.send = function (body) {
+        try { oeSeen(body, 'http'); } catch (e) { /* ignore */ }
+        return os.apply(this, arguments);
+      };
+    }
+    const WP = PAGE.WebSocket && PAGE.WebSocket.prototype;
+    if (WP) {
+      const ws = WP.send;
+      WP.send = function (data) {
+        try { oeSeen(data, 'ws', this); } catch (e) { /* ignore */ }
+        return ws.apply(this, arguments);
+      };
+    }
+  } catch (e) { /* the page can't be watched: chat can't be set up */ }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', main, { once: true });
+  else main();
+
+  function main() {
 
   /* ------------------------------------------------------------------ *
    * 1. CONSTANTS
@@ -25,7 +71,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.19.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.19.1';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -380,10 +426,10 @@
   // --- Send bet to chat -------------------------------------------------------------
   // The script learns how Stake sends a chat message (request + room) from one message
   // you send by hand, then reuses it with "<phrase> casino:<bet number>".
-  const PAGE = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
   let chatTpl = GM_getValue('chatTpl', null); // { via: 'http' | 'ws', frame, path }
   let chatSocket = null, chatSending = false, chatNextAt = 0, chatLastPhrase = -1;
-  const MSG_KEYS = /^(message|text|content|body|msg)$/i;
+  const MSG_KEYS = /^(message|text|content|body|msg|messageText|chatMessage)$/i;
+  const chatSeenNames = new Set();
   function findMsgPath(o, path = []) {
     if (!o || typeof o !== 'object') return null;
     for (const [k, v] of Object.entries(o)) {
@@ -400,50 +446,28 @@
     try { b = typeof data === 'string' ? JSON.parse(data) : data; } catch (e) { return; }
     for (const it of Array.isArray(b) ? b : [b]) {
       if (!it || typeof it !== 'object') continue;
-      const q = it.query || (it.payload && it.payload.query) || '';
-      const vars = it.variables || (it.payload && it.payload.variables);
-      if (!/^\s*mutation/i.test(q) || !/chat|message/i.test(q) || !vars) continue;
+      const pl = it.payload && typeof it.payload === 'object' ? it.payload : null;
+      const q = it.query || (pl && pl.query) || '';
+      const op = it.operationName || (pl && pl.operationName) || ((q.match(/^\s*(?:mutation|query|subscription)\s+(\w+)/) || [])[1]) || '';
+      const vars = it.variables || (pl && pl.variables);
+      if (!chatTpl && (q || op) && chatSeenNames.size < 60) {
+        const nm = (op || q.trim().split(/[\s({]/)[0] || '?') + (via === 'ws' ? ' (live)' : '');
+        if (!chatSeenNames.has(nm)) { chatSeenNames.add(nm); log(`Seen request: ${nm}`, 'info'); }
+      }
+      if (!vars || /^\s*(query|subscription)\b/i.test(q)) continue;
+      if (!/chat|message|msg/i.test(q + ' ' + op)) continue;
       const vp = findMsgPath(vars);
       if (!vp) continue;
       if (via === 'ws') chatSocket = sock;
       if (chatTpl) return; // already set up (tap Re-learn to change the room)
       const path = (it.variables ? ['variables'] : ['payload', 'variables']).concat(vp);
-      chatTpl = { via, frame: it, path };
+      chatTpl = { via, frame: it, path, op };
       GM_setValue('chatTpl', chatTpl);
-      log('Chat set up: bet messages will go to this chat room', 'info');
+      log(`Chat set up (${op || 'chat message'}): bet messages will go to this chat room`, 'info');
       if (typeof renderChatInfo === 'function') renderChatInfo();
       return;
     }
   }
-  (function hookChat() {
-    try {
-      const of = PAGE.fetch;
-      PAGE.fetch = function (input, init) {
-        try {
-          const url = typeof input === 'string' ? input : (input && input.url) || '';
-          if (/graphql/i.test(url) && init && typeof init.body === 'string') learnChat(init.body, 'http');
-        } catch (e) { /* ignore */ }
-        return of.apply(this, arguments);
-      };
-      const XP = PAGE.XMLHttpRequest && PAGE.XMLHttpRequest.prototype;
-      if (XP) {
-        const oo = XP.open, os = XP.send;
-        XP.open = function (m, url) { this.__oeUrl = url; return oo.apply(this, arguments); };
-        XP.send = function (body) {
-          try { if (/graphql/i.test(this.__oeUrl || '') && typeof body === 'string') learnChat(body, 'http'); } catch (e) { /* ignore */ }
-          return os.apply(this, arguments);
-        };
-      }
-      const WP = PAGE.WebSocket && PAGE.WebSocket.prototype;
-      if (WP) {
-        const ws = WP.send;
-        WP.send = function (data) {
-          try { if (typeof data === 'string' && data.indexOf('utation') > 0) learnChat(data, 'ws', this); } catch (e) { /* ignore */ }
-          return ws.apply(this, arguments);
-        };
-      }
-    } catch (e) { /* the page can't be hooked: chat stays off */ }
-  })();
   function latestBetNumber() {
     let best = null;
     for (const g of ['dice', 'mines']) {
@@ -2248,6 +2272,8 @@
     renderChatInfo();
   });
   renderChatInfo();
+  EARLY.handler = learnChat;
+  for (const f of EARLY.frames.splice(0)) learnChat(f[0], f[1], f[2]);
 
   // --- Minimized panel = small round button you can drag anywhere; tap opens the panel ---
   const bubble = document.createElement('div');
@@ -2373,4 +2399,5 @@
   refreshBalance();
   refreshRate();
   setInterval(() => { if (!document.hidden) refreshBalance(); }, 5000);
+  } // main
 })();
