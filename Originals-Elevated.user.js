@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.21.0
+// @version      0.21.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -588,11 +588,13 @@
   let crashCashTpl = GM_getValue('crashCashTpl', null); // { via, frame, ident }
   const CR = {
     phase: 'unknown', mult: 1, runAt: 0, endAt: 0, lastId: null, hist: [],
-    live: null,      // your bet in the current/next round
-    queued: false,   // Manual: bet waiting for the next betting window
+    live: null,      // your bet that Stake accepted (current or next round)
+    want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
+    nextTry: 0, trying: false, failLogged: 0, openSeen: 0,
     sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
-  const BET_WINDOW = 4000; // ms after a crash in which a new bet still joins the next round
+  // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
+  const GUESS_OPEN = 1500, GUESS_CLOSE = 6500;
   const findKeyPath = (o, re, path = [], depth = 0) => {
     if (!o || typeof o !== 'object' || depth > 6) return null;
     for (const k of Object.keys(o)) if (re.test(k)) return path.concat(k);
@@ -659,10 +661,12 @@
       if (e.mult && e.mult >= 1 && isFinite(e.mult)) { CR.mult = e.mult; CR.wsMultAt = Date.now(); }
       if (s) CR.wsStatusAt = Date.now();
       if (/progress|running|start(ed)?$|active|flying/.test(s) && CR.phase !== 'running') { CR.phase = 'running'; CR.runAt = Date.now(); }
-      else if (/pending|starting|waiting|betting|countdown|idle/.test(s)) { if (CR.phase !== 'betting') CR.phase = 'betting'; }
+      else if (/pending|starting|waiting|betting|countdown|idle/.test(s)) { CR.phase = 'betting'; CR.openSeen = Date.now(); }
       const ended = e.cp != null && isFinite(e.cp) && e.cp >= 1 && (!s || /complete|crash|end|finish|over|bust/.test(s) || (CR.phase === 'running' && e.cp <= CR.mult + 0.01));
       if (ended) { CR.lastWsEnd = Date.now(); onCrashEnd(e.cp, e.id); }
     }
+    crashCheckAuto();
+    crashTryBet();
   }
   // Fallback when no live round data shows up: ask Stake for the latest finished round.
   const CRASH_LIST = `query OECrashList { crashGameList(limit: 1, offset: 0) { id crashpoint } }`;
@@ -692,11 +696,40 @@
     if (id == null && now - CR.endAt < 2500) return; // same round seen twice
     CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point;
     CR.hist.unshift(point); if (CR.hist.length > 12) CR.hist.length = 12;
-    const L = CR.live; // placed after the previous crash, so it played the round that just ended
+    const L = CR.live; // accepted after the previous crash, so it played the round that just ended
     if (L && !L.settled) { const at = L.cashedAt || L.cashout; crashSettle(L, at > 0 && point >= at, at, point); }
+    if (L) L.point = point;
     CR.live = null;
-    if (CR.queued && !CR.live) { CR.queued = false; manualPlace(); }
-    if (state.running && cfg.cStrat === 'acund' && !CR.live) setTimeout(crashAcundBet, 300);
+    if (state.running && cfg.cStrat === 'acund' && !CR.want) crashAcundBet();
+    renderCrash();
+  }
+  // Is Stake taking bets for the next round right now?
+  function betOpen() {
+    if (CR.phase !== 'betting') return false;
+    const now = Date.now();
+    if (now - CR.openSeen < 2500) return true;           // Stake says the countdown is on
+    if (now - CR.wsStatusAt < 2500) return false;        // Stake sends status, but not "open" (yet)
+    return now - CR.endAt > GUESS_OPEN && now - CR.endAt < GUESS_CLOSE;
+  }
+  // Send the waiting bet once Stake opens the round; if refused, retry every second.
+  async function crashTryBet() {
+    const W = CR.want;
+    if (!W || CR.trying || (CR.live && !CR.live.settled) || !betOpen() || Date.now() < CR.nextTry) return;
+    CR.trying = true;
+    const ok = await crashBet(W.amount, W.cashout, W.extra, CR.failLogged === CR.endAt);
+    CR.trying = false;
+    if (ok) { if (CR.want === W) CR.want = null; }
+    else { CR.failLogged = CR.endAt; CR.nextTry = Date.now() + 1000; }
+    renderCrash();
+  }
+  // Auto cashout passed (live multiplier from Stake): the bet is won now.
+  function crashCheckAuto() {
+    const L = CR.live;
+    if (!L || L.settled || L.cashedAt || !(L.cashout > 0) || CR.phase !== 'running') return;
+    if (Date.now() - CR.wsMultAt > 1500 || CR.mult < L.cashout) return;
+    L.early = true;
+    crashSettle(L, true, L.cashout, null);
+    if (state.running && cfg.cStrat === 'acund' && !CR.want) crashAcundBet(); // next step waits for the next round
     renderCrash();
   }
 
@@ -717,13 +750,11 @@
       } else await gql(frame);
     } finally { CR.sending = false; }
   }
-  // A new bet joins the next round if it's sent soon after a crash; otherwise it waits.
-  const inBetWindow = () => CR.phase === 'betting' && Date.now() - CR.endAt < BET_WINDOW;
-  async function crashBet(amount, cashout, extra) {
+  async function crashBet(amount, cashout, extra, quiet) {
     const L = Object.assign({ amount: round2(amount), cashout: cashout > 0 ? round2(cashout) : 0, settled: false, cashedAt: 0 }, extra || {});
-    CR.live = L;
     try { await crashSend(L.amount, L.cashout); }
-    catch (e) { log('Crash bet failed: ' + (e.message || e), 'err'); if (CR.live === L) CR.live = null; renderCrash(); return false; }
+    catch (e) { if (!quiet) log('Crash bet refused, retrying every second: ' + (e.message || e), 'warn'); return false; }
+    CR.live = L;
     if (isSim() && !state.running) cfg.simBalance = round2(cfg.simBalance - L.amount);
     if (isSim() && state.running) state.simBalance = round2(state.simBalance - L.amount);
     renderCrash();
@@ -732,6 +763,7 @@
   function crashSettle(L, won, at, point) {
     L.settled = true;
     const mult = won ? at : 0;
+    L.mult = mult; L.net = round2(L.amount * mult - L.amount);
     const r = { amount: L.amount, wallet: 0, payout: round2(L.amount * mult), mult, won, result: point, betId: '' };
     if (isSim()) {
       if (state.running) state.simBalance = round2(state.simBalance + r.payout);
@@ -751,27 +783,29 @@
   function crashAcundPlan() { const a = state.cAcund, st = X_ACUND[a.step]; return { amount: round2(a.base * st.factor), cashout: st.x, step: a.step + 1, base: a.base }; }
   function crashAcundText() { const b = crashAcundPlan(); return `${idr(b.amount)}, cashout ${xMult(b.cashout)} (step ${b.step}, base ${idr(b.base)})`; }
   function crashRunStart() {
-    CR.live = null; CR.queued = false;
-    log(inBetWindow() ? 'Crash: betting this round' : 'Crash: waiting for the next round', 'info');
-    if (inBetWindow()) crashAcundBet();
+    CR.want = null;
+    log(betOpen() ? 'Crash: betting this round' : 'Crash: waiting for the next round', 'info');
+    crashAcundBet();
     renderCrash();
   }
   function crashAcundBet() {
-    if (!state.running || cfg.cStrat !== 'acund' || CR.live) return;
+    if (!state.running || cfg.cStrat !== 'acund' || CR.want || (CR.live && !CR.live.settled)) return;
     const b = crashAcundPlan();
     const worst = round2(state.profit - b.amount);
     if (cfg.maxBet > 0 && b.amount > cfg.maxBet) return stop('next bet ' + idr(b.amount) + ' is above max bet');
     if (cfg.stopLoss > 0 && worst < -cfg.stopLoss) return stop(`next bet ${idr(b.amount)} could cross stop-loss (${signed(idr(-cfg.stopLoss), -cfg.stopLoss)})`);
     if (cfg.trailingStop > 0 && state.runPeak > 0 && worst <= state.runPeak - cfg.trailingStop) return stop(`next bet ${idr(b.amount)} could cross trailing stop`);
     if (isSim() && b.amount > state.simBalance) return stop('not enough simulation balance');
-    crashBet(b.amount, b.cashout, { step: b.step, base: b.base });
+    CR.want = { amount: b.amount, cashout: b.cashout, extra: { step: b.step, base: b.base } };
+    crashTryBet();
   }
 
   // Manual
   function manualPlace() {
     const amt = round2(Math.max(0, cfg.cAmount || 0));
     if (isSim() && amt > cfg.simBalance) return log('Not enough simulation balance', 'err');
-    crashBet(amt, cfg.cAuto, { manual: true });
+    CR.want = { amount: amt, cashout: cfg.cAuto, extra: { manual: true } };
+    crashTryBet();
   }
   async function manualCashout() {
     const L = CR.live;
@@ -819,17 +853,21 @@
     const m = $('cmult');
     m.textContent = CR.phase === 'unknown' ? '–' : xMult(running ? est : CR.hist[0] || 1);
     m.style.color = running ? '#1fff20' : CR.phase === 'betting' ? '#ed4163' : '#fff';
-    const L = CR.live;
+    crashCheckAuto();
+    crashTryBet();
+    const L = CR.live, open = betOpen();
+    const won = L && L.settled && L.mult > 0 && running; // won during this round
     $('cstat').textContent = CR.phase === 'unknown' ? 'Waiting for the next round'
-      : running ? (L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
-      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (L && !L.settled ? ' · your bet is in for the next round' : '');
+      : running ? (won ? `Cashed out at ${xMult(L.mult)} (+${idr(L.net)})` : L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
+      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (L && !L.settled ? ' · your bet is in for the next round' : open ? ' · taking bets' : '');
     $('cres').innerHTML = chipsHtml(CR.hist, 2);
     const btn = $('cbtn');
-    if (L && !L.settled && L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Cashed out ' + xMult(L.cashedAt); }
+    if (won) { btn.className = 'dab-cbtn wait'; btn.textContent = `Cashed out ${xMult(L.mult)} (+${idr(L.net)})`; }
+    else if (L && !L.settled && L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Cashed out ' + xMult(L.cashedAt); }
     else if (L && !L.settled && running) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
     else if (L && !L.settled) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
-    else if (CR.queued) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Waiting for next round (tap to cancel)'; }
-    else { btn.className = 'dab-cbtn'; btn.textContent = inBetWindow() ? 'Bet' : 'Bet (next round)'; }
+    else if (CR.want && cfg.cStrat === 'manual') { btn.className = 'dab-cbtn wait'; btn.textContent = open ? 'Placing bet…' : 'Waiting for next round (tap to cancel)'; }
+    else { btn.className = 'dab-cbtn'; btn.textContent = open ? 'Bet' : 'Bet (next round)'; }
     const amt = Number(cfg.cAmount) || 0, auto = Number(cfg.cAuto) || 0;
     $('cwin').textContent = auto > 1 ? '+' + idr(round2(amt * (auto - 1))) : 'cash out by hand';
     const a = state.cAcund;
@@ -1455,6 +1493,7 @@
       keepAliveAudio(false);
       if (reason) log('Stopped: ' + reason, 'warn');
       if (isCrash()) { // Crash has no bet loop to finish the run
+        if (CR.want && CR.want.extra && CR.want.extra.step) CR.want = null; // Acund's next bet is dropped
         if (isSim()) cfg.simBalance = state.simBalance;
         saveCfg(); saveSess(); saveExports(true);
         try { writeForm(); } catch (e) { /* ignore */ }
@@ -2828,9 +2867,9 @@
     const L = CR.live;
     if (L && !L.settled && CR.phase === 'running') return manualCashout();
     if (L && !L.settled) return;
-    if (CR.queued) { CR.queued = false; return renderCrash(); }
+    if (CR.want) { CR.want = null; return renderCrash(); } // cancel the waiting bet
     if (!isSim() && !crashTpl) return log('Place one Crash bet by hand on Stake first, so the script can learn it', 'warn');
-    if (inBetWindow()) manualPlace(); else { CR.queued = true; renderCrash(); }
+    manualPlace(); // sent now if Stake is taking bets, otherwise at the next countdown
   });
 
   // --- Minimized panel = small round button you can drag anywhere; tap opens the panel ---
