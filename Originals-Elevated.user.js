@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.23.1
+// @version      0.23.2
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.2';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -596,6 +596,7 @@
     live: null,      // your bet that Stake accepted (current or next round)
     want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
     nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0, roundNo: 0, lastMsgAt: 0,
+    rates: GM_getValue('crashRates', []), fieldsLogged: false,
     sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
   // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
@@ -653,7 +654,13 @@
       const cp = keys.find((k) => /^crash_?point$/i.test(k));
       const st = keys.find((k) => /^status$/i.test(k));
       const mk = keys.find((k) => /^(multiplier|currentMultiplier)$/i.test(k));
-      if (cp || (st && mk)) seen.push({ cp: cp ? Number(x[cp]) : null, status: st ? String(x[st]) : '', mult: mk ? Number(x[mk]) : null, id: x.id || null, path });
+      if (cp || (st && mk)) {
+        if (!CR.fieldsLogged) { CR.fieldsLogged = true; log(`Crash round fields: ${keys.join(', ').slice(0, 160)}`, 'info'); }
+        const sk = keys.find((k) => /^(startTime|startedAt|start_time|startAt)$/i.test(k));
+        const ek = keys.find((k) => /^(elapsed|elapsedTime|timeElapsed)$/i.test(k));
+        seen.push({ cp: cp ? Number(x[cp]) : null, status: st ? String(x[st]) : '', mult: mk ? Number(x[mk]) : null, id: x.id || null, path,
+          start: sk ? x[sk] : null, elapsed: ek ? Number(x[ek]) : null });
+      }
       for (const k of keys) if (x[k] && typeof x[k] === 'object') walk(x[k], path + '.' + k, d + 1);
     })(o, '', 0);
     if (!seen.length) {
@@ -667,6 +674,11 @@
       if (e.mult && e.mult >= 1 && isFinite(e.mult)) { CR.mult = e.mult; CR.wsMultAt = Date.now(); }
       if (s) CR.wsStatusAt = Date.now();
       if (/progress|running|start(ed)?$|active|flying/.test(s) && CR.phase !== 'running') { CR.phase = 'running'; CR.runAt = Date.now(); CR.roundNo++; }
+      if (CR.phase === 'running') { // Stake's own timing, when it sends it, beats our guess
+        const st0 = e.start != null ? (typeof e.start === 'number' ? (e.start < 1e12 ? e.start * 1000 : e.start) : Date.parse(e.start)) : NaN;
+        if (isFinite(st0) && Date.now() - st0 >= 0 && Date.now() - st0 < MAX_EST_MS) CR.runAt = st0;
+        else if (e.elapsed != null && isFinite(e.elapsed) && e.elapsed >= 0) CR.runAt = Date.now() - (e.elapsed < 1000 && e.elapsed % 1 ? e.elapsed * 1000 : e.elapsed);
+      }
       else if (/pending|starting|waiting|betting|countdown|idle/.test(s)) { CR.phase = 'betting'; CR.openSeen = Date.now(); }
       const ended = e.cp != null && isFinite(e.cp) && e.cp >= 1 && (!s || /complete|crash|end|finish|over|bust/.test(s) || (CR.phase === 'running' && e.cp <= CR.mult + 0.01));
       if (ended) { CR.lastWsEnd = Date.now(); onCrashEnd(e.cp, e.id); }
@@ -700,6 +712,14 @@
     const now = Date.now();
     if (id != null && id === CR.lastId) return;
     if (id == null && now - CR.endAt < 2500) return; // same round seen twice
+    if (CR.phase === 'running' && CR.runAt && point >= 1.2) { // learn Stake's real speed from this round
+      const t = now - CR.runAt;
+      if (t > 1000 && t < 300000) {
+        CR.rates.push(Math.log(point) / t);
+        if (CR.rates.length > 20) CR.rates.shift();
+        GM_setValue('crashRates', CR.rates);
+      }
+    }
     CR.prevEndAt = CR.endAt;
     CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point; CR.lastMsgAt = now;
     CR.hist.unshift(point); if (CR.hist.length > 12) CR.hist.length = 12;
@@ -849,7 +869,14 @@
     if (Date.now() - CR.wsMultAt < 1500) return CR.mult;
     const t = Date.now() - CR.runAt;
     if (!CR.runAt || t < 0 || t > MAX_EST_MS) return null;
-    return Math.max(1, Math.floor(100 * Math.exp(0.00006 * t)) / 100);
+    return Math.max(1, Math.floor(100 * Math.exp(crashRate() * t)) / 100);
+  }
+  // Growth speed: the middle of the last 20 real rounds, a little lower so the display trails, never leads.
+  function crashRate() {
+    const r = CR.rates.filter((x) => x > 0 && isFinite(x));
+    if (r.length < 3) return 0.00005;
+    const v = r.slice().sort((a, b) => a - b)[Math.floor(r.length / 2)];
+    return v * 0.95;
   }
   // Forget the round state (page opened or back from the background): wait for Stake's next message.
   function crashResetView() {
