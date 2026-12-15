@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.24.0
+// @version      0.24.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.24.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.24.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -1842,6 +1842,7 @@
     ['hBet', 'Target bet (IDR)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hPre', 'Pre-roll (Rp 0 bets)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hStage', 'Bets per stage', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['hRisk', 'Loss if no hit by end of stage 4', 'info', null, { game: 'limbo', lstrat: 'hunt' }],
     ['limbobox', '', 'limbobox', null, { game: 'limbo' }],
     ['cStrat', 'Strategy', 'select', CRASH_STRATS, { game: 'crash' }],
     ['cBaseBet', 'Base bet (IDR)', 'number', null, { game: 'crash', cstrat: 'acund' }],
@@ -2375,7 +2376,16 @@
   function chipsHtml(list, okAt) {
     return list.map((x) => `<span class="${okAt && x >= okAt ? 'w' : ''}">${xMult(x)}</span>`).join('');
   }
+  // Payout hunt: what the 4 rising stages cost, and how often a hunt gets through them without a hit.
+  function renderHuntRisk() {
+    const per = Math.max(1, Math.floor(cfg.hStage) || 1), pre = Math.max(0, Math.floor(cfg.hPre) || 0);
+    const cost = [1, 2, 3, 4].reduce((a, k) => a + per * Math.round(cfg.hBet * k / 4), 0);
+    const p = Math.min(1, 0.99 / Math.max(1.01, cfg.hTarget || 1.01));
+    const miss = Math.pow(1 - p, pre + 4 * per) * 100;
+    $('hRisk').textContent = `${idr(cost)} (about ${miss < 1 ? num(miss, 2) : num(Math.round(miss), 0)}% of hunts)`;
+  }
   function renderLimbo() {
+    renderHuntRisk();
     const tgt = cfg.lStrat === 'hunt' ? cfg.hTarget : cfg.lStrat === 'acund' ? X_ACUND[state.lAcund.step].x : cfg.lTarget;
     $('lchance').textContent = num(99 / Math.max(1.01, tgt || 1.01), 4) + '%';
     $('lres').innerHTML = chipsHtml(state.lRes, tgt);
