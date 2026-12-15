@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.24.1
+// @version      0.25.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.24.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.25.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -134,6 +134,9 @@
   const EXPORT_LIMIT = 20000; // bets kept per game for Export CSV (saved across reloads)
   const GAMES = [['dice', 'Dice'], ['mines', 'Mines'], ['limbo', 'Limbo'], ['crash', 'Crash']];
   const GAME_IDS = GAMES.map((g) => g[0]);
+  // Stake's smallest bet in every game (IDR). Rp 0 bets are still allowed; anything in between becomes Rp 2.
+  const MIN_BET = 2;
+  const minBet = (a) => (a > 0 && a < MIN_BET ? MIN_BET : a);
   const gameName = (g) => (GAMES.find((x) => x[0] === g) || [0, g])[1];
   const LIMBO_STRATS = [['custom', 'Custom'], ['acund', 'Acund 1.48x'], ['hunt', 'Payout hunt']];
   const CRASH_STRATS = [['manual', 'Manual'], ['acund', 'Acund 1.48x']];
@@ -192,6 +195,7 @@
     hBet: 800,            // Payout hunt: target bet (IDR), reached in 4 steps
     hPre: 400,            // Payout hunt: Rp 0 bets first
     hStage: 200,          // Payout hunt: bets per stage
+    hNoStop: 'off',       // Payout hunt: on = after a hit, start again from the pre-roll
     cStrat: 'manual',     // Crash strategy
     cBaseBet: 0,          // Crash Acund 1.48x base bet (IDR)
     cAmount: 0,           // Crash Manual: bet amount (IDR)
@@ -778,7 +782,7 @@
     } finally { CR.sending = false; }
   }
   async function crashBet(amount, cashout, extra, quiet) {
-    const L = Object.assign({ amount: round2(amount), cashout: cashout > 0 ? round2(cashout) : 0, settled: false, cashedAt: 0 }, extra || {});
+    const L = Object.assign({ amount: minBet(round2(amount)), cashout: cashout > 0 ? round2(cashout) : 0, settled: false, cashedAt: 0 }, extra || {});
     try { await crashSend(L.amount, L.cashout); }
     catch (e) { return false; } // Stake not taking bets yet: retried every second, no log
     CR.live = L;
@@ -809,7 +813,7 @@
   }
 
   // Acund 1.48x on Crash: one bet per round, auto cashout 1.48x / 1.29x / 1.13x.
-  function crashAcundPlan() { const a = state.cAcund, st = X_ACUND[a.step]; return { amount: round2(a.base * st.factor), cashout: st.x, step: a.step + 1, base: a.base }; }
+  function crashAcundPlan() { const a = state.cAcund, st = X_ACUND[a.step]; return { amount: minBet(round2(a.base * st.factor)), cashout: st.x, step: a.step + 1, base: a.base }; }
   function crashAcundText() { const b = crashAcundPlan(); return `${idr(b.amount)}, cashout ${xMult(b.cashout)} (step ${b.step}, base ${idr(b.base)})`; }
   function crashRunStart() {
     CR.want = null;
@@ -831,7 +835,7 @@
 
   // Manual
   function manualPlace() {
-    const amt = round2(Math.max(0, cfg.cAmount || 0));
+    const amt = minBet(round2(Math.max(0, cfg.cAmount || 0)));
     if (isSim() && amt > cfg.simBalance) return log('Not enough simulation balance', 'err');
     CR.want = { amount: amt, cashout: cfg.cAuto, extra: { manual: true } };
     crashTryBet();
@@ -1201,7 +1205,7 @@
   // Bet for the next ladder step: enough to win back what the ladder spent, plus the target.
   function ladderAmount(tiles, spent, target) {
     const mult = minesMult(minesN(), tiles.length);
-    return Math.max(isSim() ? 0 : 2, Math.ceil((target + spent) / (mult - 1)));
+    return Math.max(MIN_BET, Math.ceil((target + spent) / (mult - 1)));
   }
   // Acund Wager mode: the panel shows the Mines grid while recovering with Mines Ladder.
   const recView = () => !isMines() && isWager() && state.wager.recovering;
@@ -1218,10 +1222,8 @@
       mult: fields.length ? minesMult(m, fields.length) : 0, cond: `${m} mines`, target: fields.map((f) => f + 1).join(' ') }, extra || {});
   }
 
-  const LIMBO_MIN = 2; // Stake's smallest real Limbo bet (IDR); Rp 0 bets are still allowed
-  const limboBase = () => (isSim() ? cfg.lBaseBet : Math.max(LIMBO_MIN, cfg.lBaseBet));
+  const limboBase = () => minBet(cfg.lBaseBet); // a base under Rp 2 starts at Rp 2 (doubling from there)
   function limboBet(amount, target, extra) {
-    if (!isSim() && amount > 0 && amount < LIMBO_MIN) amount = LIMBO_MIN;
     target = clamp(round2(target), 1.01, 1000000);
     return Object.assign({ game: 'limbo', amount: round2(Math.max(0, amount)), target, mult: target, chance: 99 / target, cond: 'limbo' }, extra || {});
   }
@@ -1231,11 +1233,11 @@
     if (i < pre) return { amount: 0, stage: 0, inStage: i, len: pre };
     const j = i - pre, k = Math.floor(j / per);
     // Stages 1–4 rise to the target bet; after that each bet is sized so a hit pays back the whole hunt.
-    const amount = k < 4 ? Math.round(cfg.hBet * (k + 1) / 4) : huntBreakEven();
+    const amount = k < 4 ? minBet(Math.round(cfg.hBet * (k + 1) / 4)) : huntBreakEven();
     return { amount, stage: k + 1, inStage: j % per, len: per, be: k >= 4 };
   }
   function huntBreakEven() {
-    return Math.max(Math.round(cfg.hBet), Math.ceil(state.hunt.spent / Math.max(0.01, cfg.hTarget - 1)));
+    return minBet(Math.max(Math.round(cfg.hBet), Math.ceil(state.hunt.spent / Math.max(0.01, cfg.hTarget - 1))));
   }
   function limboPlan() {
     if (cfg.lStrat === 'hunt') {
@@ -1249,7 +1251,13 @@
     return limboBet(state.lBet, cfg.lTarget);
   }
 
+  // Every planned bet respects Stake's minimum (shown in the panel the same way).
   function planNext() {
+    const b = planNextRaw();
+    if (b && b.amount > 0 && b.amount < MIN_BET) b.amount = MIN_BET;
+    return b;
+  }
+  function planNextRaw() {
     if (isLimbo()) return limboPlan();
     if (isMines()) {
       if (cfg.mStrat === 'spam') {
@@ -1327,7 +1335,11 @@
       if (r.result != null) h.best = Math.max(h.best, r.result);
       if (!h.hit && r.result != null && r.result >= cfg.hTarget) {
         h.hit = true;
-        stop(`payout hunt hit ${xMult(r.result)} with ${idr(r.amount)} (hunt bet ${num(h.placed, 0)}, spent ${idr(h.spent)})`);
+        const what = `${xMult(r.result)} with ${idr(r.amount)} (hunt bet ${num(h.placed, 0)}, spent ${idr(h.spent)})`;
+        if (cfg.hNoStop === 'on') { // keep hunting: start over from the pre-roll
+          state.hunt = { placed: 0, spent: 0, best: 0, hit: false, hits: (h.hits || 0) + 1 };
+          log(`Payout hunt hit ${what}: hunt restarted`, 'info');
+        } else stop(`payout hunt hit ${what}`);
       }
       return;
     }
@@ -1843,6 +1855,7 @@
     ['hPre', 'Pre-roll (Rp 0 bets)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hStage', 'Bets per stage', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hRisk', 'Loss if no hit by end of stage 4', 'info', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['hNoStop', 'No stop (restart after a hit)', 'select', [['off', 'Off'], ['on', 'On']], { game: 'limbo', lstrat: 'hunt' }],
     ['limbobox', '', 'limbobox', null, { game: 'limbo' }],
     ['cStrat', 'Strategy', 'select', CRASH_STRATS, { game: 'crash' }],
     ['cBaseBet', 'Base bet (IDR)', 'number', null, { game: 'crash', cstrat: 'acund' }],
@@ -2379,7 +2392,7 @@
   // Payout hunt: what the 4 rising stages cost, and how often a hunt gets through them without a hit.
   function renderHuntRisk() {
     const per = Math.max(1, Math.floor(cfg.hStage) || 1), pre = Math.max(0, Math.floor(cfg.hPre) || 0);
-    const cost = [1, 2, 3, 4].reduce((a, k) => a + per * Math.round(cfg.hBet * k / 4), 0);
+    const cost = [1, 2, 3, 4].reduce((a, k) => a + per * minBet(Math.round(cfg.hBet * k / 4)), 0);
     const p = Math.min(1, 0.99 / Math.max(1.01, cfg.hTarget || 1.01));
     const miss = Math.pow(1 - p, pre + 4 * per) * 100;
     $('hRisk').textContent = `${idr(cost)} (about ${miss < 1 ? num(miss, 2) : num(Math.round(miss), 0)}% of hunts)`;
@@ -2396,14 +2409,14 @@
     if (pre > 0) steps.push([0, 'Pre']);
     const lastShown = Math.max(5, cur.stage + 1);
     for (let k = 1; k <= lastShown && steps.length < 7; k++) {
-      const label = k <= 4 ? num(Math.round(cfg.hBet * k / 4), 0) : k === cur.stage ? num(cur.amount, 0) : 'BE';
+      const label = k <= 4 ? num(minBet(Math.round(cfg.hBet * k / 4)), 0) : k === cur.stage ? num(cur.amount, 0) : 'BE';
       if (k >= cur.stage - 4) steps.push([k, label]);
     }
     $('hsteps').innerHTML = steps.map(([k, l]) => `<div class="${k < cur.stage ? 'done' : k === cur.stage ? 'now' : ''}">${l}</div>`).join('');
     $('hstage').textContent = cur.stage === 0 ? 'Pre-roll · Rp 0' : `Stage ${cur.stage} · ${idr(cur.amount)}${cur.be ? ' (break-even)' : ''}`;
     $('hcount').textContent = `${num(cur.inStage, 0)} / ${num(cur.len, 0)} bets`;
     $('hfill').style.width = Math.min(100, (cur.inStage / Math.max(1, cur.len)) * 100) + '%';
-    $('hbets').textContent = num(h.placed, 0) + (pre ? ` (${num(Math.min(h.placed, pre), 0)} pre-roll)` : '');
+    $('hbets').textContent = num(h.placed, 0) + (pre ? ` (${num(Math.min(h.placed, pre), 0)} pre-roll)` : '') + (h.hits ? ` · hits so far: ${h.hits}` : '');
     $('hspent').textContent = idr(h.spent);
     $('hbest').textContent = h.best ? xMult(h.best) : '–';
     const win = round2(cur.amount * (cfg.hTarget - 1) - h.spent);
@@ -2760,7 +2773,7 @@
   $('btn').addEventListener('click', startStop);
   $('lstart').addEventListener('click', startStop);
   function setLiveBet(v) {
-    cfg.mBaseBet = Math.max(isSim() ? 0 : 2, Math.round(v));
+    cfg.mBaseBet = Math.max(MIN_BET, Math.round(v));
     setField('mBaseBet', 'number', cfg.mBaseBet);
     saveCfg();
     render(); // used from the next game
