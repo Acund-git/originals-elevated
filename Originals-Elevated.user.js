@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.21.2
+// @version      0.22.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.2';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.22.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -265,27 +265,29 @@
     bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]],
     streak: 0, maxWin: 0, maxLose: 0, peak: 0, trough: 0,
   });
-  const SESS_KEY = { dice: 'sess', mines: 'sessMines', limbo: 'sessLimbo', crash: 'sessCrash' };
-  function loadSess(game) {
-    const saved = GM_getValue(SESS_KEY[game], {});
+  const SESS_KEY = 'sessAll'; // one graph, records and stats for all games
+  function loadSess() {
+    const saved = GM_getValue(SESS_KEY, {});
     const x = Object.assign(NEW_SESSION(), saved);
     if (!('peak' in saved)) for (const p of x.pts) { x.peak = Math.max(x.peak, p[1]); x.trough = Math.min(x.trough, p[1]); }
     return x;
   }
-  const sessions = Object.fromEntries(GAME_IDS.map((g) => [g, loadSess(g)])); // each game has its own graph and records
-  let sess = sessions[cfg.game];
+  const sharedSess = loadSess();
+  const sessions = Object.fromEntries(GAME_IDS.map((g) => [g, sharedSess])); // every game uses the same session
+  let sess = sharedSess;
   let sessDirty = 0;
-  const saveSess = () => { GM_setValue(SESS_KEY[cfg.game], sess); sessDirty = 0; };
+  const saveSess = () => { GM_setValue(SESS_KEY, sess); sessDirty = 0; };
   let maxBetAll = Number(GM_getValue('maxBetAll', 0)) || 0; // biggest single bet in Dice or Mines (since Reset)
-  // Every bet since Reset (last 20.000 per game), saved so it survives reloads (for Export CSV).
-  const EXP_KEY = { dice: 'expDice', mines: 'expMines', limbo: 'expLimbo', crash: 'expCrash' };
-  const exportsByGame = Object.fromEntries(GAME_IDS.map((g) => [g, GM_getValue(EXP_KEY[g], [])]));
-  let exportRows = exportsByGame[cfg.game];
+  // Every bet since Reset from all games (last 20.000), saved so it survives reloads (for Export CSV).
+  const EXP_KEY = 'expAll';
+  const sharedExports = GM_getValue(EXP_KEY, []);
+  const exportsByGame = { all: sharedExports };
+  let exportRows = sharedExports;
   let expDirty = false, expSavedAt = 0;
   function saveExports(force) {
     if (!expDirty) return;
     if (!force && performance.now() - expSavedAt < 10000) return;
-    for (const g of GAME_IDS) GM_setValue(EXP_KEY[g], exportsByGame[g]);
+    GM_setValue(EXP_KEY, sharedExports);
     expDirty = false; expSavedAt = performance.now();
   }
   window.addEventListener('pagehide', () => saveExports(true));
@@ -426,7 +428,7 @@
   async function lookupBetNumbers() {
     if (iidState === 'none') return;
     const pending = new Set();
-    for (const g of GAME_IDS) for (const row of exportsByGame[g]) {
+    for (const row of sharedExports) {
       const id = row[10];
       if (id && !/^\d+$/.test(id) && (iidTries[id] || 0) < 3) pending.add(id);
     }
@@ -444,7 +446,7 @@
         if (list.length < IID_PAGE) break; // reached the end of Stake's list
       }
       let changed = false;
-      for (const g of GAME_IDS) for (const row of exportsByGame[g]) {
+      for (const row of sharedExports) {
         if (row[10] && iidMap[row[10]]) { row[10] = iidMap[row[10]]; changed = true; }
       }
       for (const id of pending) iidTries[id] = (iidTries[id] || 0) + 1;
@@ -517,12 +519,8 @@
   }
   function latestBetNumber() {
     let best = null;
-    for (const g of GAME_IDS) {
-      const rows = exportsByGame[g];
-      for (let i = rows.length - 1; i >= 0; i--) {
-        if (/^\d+$/.test(rows[i][10] || '')) { if (!best || rows[i][1] > best[1]) best = rows[i]; break; }
-      }
-    }
+    const rows = sharedExports;
+    for (let i = rows.length - 1; i >= 0; i--) if (/^\d+$/.test(rows[i][10] || '')) { best = rows[i]; break; }
     return best ? best[10] : '';
   }
   function pickPhrase() {
@@ -590,7 +588,7 @@
     phase: 'unknown', mult: 1, runAt: 0, endAt: 0, lastId: null, hist: [],
     live: null,      // your bet that Stake accepted (current or next round)
     want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
-    nextTry: 0, trying: false, failLogged: 0, openSeen: 0,
+    nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0,
     sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
   // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
@@ -694,6 +692,7 @@
     const now = Date.now();
     if (id != null && id === CR.lastId) return;
     if (id == null && now - CR.endAt < 2500) return; // same round seen twice
+    CR.prevEndAt = CR.endAt;
     CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point;
     CR.hist.unshift(point); if (CR.hist.length > 12) CR.hist.length = 12;
     const L = CR.live; // accepted after the previous crash, so it played the round that just ended
@@ -752,7 +751,7 @@
   async function crashBet(amount, cashout, extra, quiet) {
     const L = Object.assign({ amount: round2(amount), cashout: cashout > 0 ? round2(cashout) : 0, settled: false, cashedAt: 0 }, extra || {});
     try { await crashSend(L.amount, L.cashout); }
-    catch (e) { if (!quiet) log('Crash bet refused, retrying every second: ' + (e.message || e), 'warn'); return false; }
+    catch (e) { return false; } // Stake not taking bets yet: retried every second, no log
     CR.live = L;
     if (isSim() && !state.running) cfg.simBalance = round2(cfg.simBalance - L.amount);
     if (isSim() && state.running) state.simBalance = round2(state.simBalance - L.amount);
@@ -763,6 +762,7 @@
     L.settled = true;
     const mult = won ? at : 0;
     L.mult = mult; L.net = round2(L.amount * mult - L.amount);
+    CR.lastRes = { won, mult, net: L.net, step: L.step, point, at: Date.now() };
     const r = { amount: L.amount, wallet: 0, payout: round2(L.amount * mult), mult, won, result: point, betId: '' };
     if (isSim()) {
       if (state.running) state.simBalance = round2(state.simBalance + r.payout);
@@ -855,16 +855,25 @@
     crashCheckAuto();
     crashTryBet();
     const L = CR.live, open = betOpen();
-    const won = L && L.settled && L.mult > 0 && running; // won during this round
-    $('cstat').textContent = CR.phase === 'unknown' ? 'Waiting for the next round'
-      : running ? (won ? `Cashed out at ${xMult(L.mult)} (+${idr(L.net)})` : L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
-      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (L && !L.settled ? ' · your bet is in for the next round' : open ? ' · taking bets' : '');
+    const R = CR.lastRes;
+    // Result of this round: won during it, or (after the crash) won/lost at the crash.
+    const resNow = R && (running ? R.at >= CR.endAt && R.won : R.at > CR.prevEndAt); // after a crash: the round that just ended
+    const winTxt = R && R.won ? `<span style="color:#1fff20;font-weight:700">Cashed out at ${xMult(R.mult)} · WIN +${idr(R.net)}</span>` : '';
+    const lossTxt = R && !R.won ? `<span style="color:#ed4163;font-weight:700">LOSS ${signed(idr(R.net), R.net)}</span>` : '';
+    $('cstat').innerHTML = CR.phase === 'unknown' ? 'Waiting for the next round'
+      : running ? (resNow ? winTxt : L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
+      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (resNow ? ' · ' + (R.won ? winTxt : lossTxt) : '') + (L && !L.settled ? ' · your bet is in for the next round' : !resNow && open ? ' · taking bets' : '');
+    if (R) {
+      $('clast').style.display = '';
+      $('clastl').textContent = (R.step ? `Step ${R.step} · ` : 'Last bet · ') + (R.won ? `cashed out ${xMult(R.mult)}` : `crashed ${R.point != null ? xMult(R.point) : ''}`);
+      $('clastv').textContent = signed(idr(R.net), R.net);
+      $('clastv').style.color = R.won ? '#1fff20' : '#ed4163';
+    }
     $('cres').innerHTML = chipsHtml(CR.hist, 2);
     const btn = $('cbtn');
-    if (won) { btn.className = 'dab-cbtn wait'; btn.textContent = `Cashed out ${xMult(L.mult)} (+${idr(L.net)})`; }
-    else if (L && !L.settled && L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Cashed out ' + xMult(L.cashedAt); }
-    else if (L && !L.settled && running) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
-    else if (L && !L.settled) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
+    if (L && !L.settled && L.cashedAt && !CR.want) { btn.className = 'dab-cbtn'; btn.textContent = 'Bet (next round)'; } // cashed out: queue the next one
+    else if (L && !L.settled && running && !L.cashedAt) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
+    else if (L && !L.settled && !L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
     else if (CR.want && cfg.cStrat === 'manual') { btn.className = 'dab-cbtn wait'; btn.textContent = open ? 'Placing bet…' : 'Waiting for next round (tap to cancel)'; }
     else { btn.className = 'dab-cbtn'; btn.textContent = open ? 'Bet' : 'Bet (next round)'; }
     const amt = Number(cfg.cAmount) || 0, auto = Number(cfg.cAuto) || 0;
@@ -1153,7 +1162,10 @@
       mult: fields.length ? minesMult(m, fields.length) : 0, cond: `${m} mines`, target: fields.map((f) => f + 1).join(' ') }, extra || {});
   }
 
+  const LIMBO_MIN = 2; // Stake's smallest real Limbo bet (IDR); Rp 0 bets are still allowed
+  const limboBase = () => (isSim() ? cfg.lBaseBet : Math.max(LIMBO_MIN, cfg.lBaseBet));
   function limboBet(amount, target, extra) {
+    if (!isSim() && amount > 0 && amount < LIMBO_MIN) amount = LIMBO_MIN;
     target = clamp(round2(target), 1.01, 1000000);
     return Object.assign({ game: 'limbo', amount: round2(Math.max(0, amount)), target, mult: target, chance: 99 / target, cond: 'limbo' }, extra || {});
   }
@@ -1259,10 +1271,10 @@
       }
       return;
     }
-    if (bet.step) { acundAdvance(state.lAcund, r.won, cfg.lBaseBet); return; }
+    if (bet.step) { acundAdvance(state.lAcund, r.won, limboBase()); return; }
     const mode = r.won ? cfg.lOnWin : cfg.lOnLoss;
     const pct = r.won ? cfg.lOnWinPct : cfg.lOnLossPct;
-    state.lBet = mode === 'increase' ? round2(state.lBet * (1 + pct / 100)) : cfg.lBaseBet;
+    state.lBet = mode === 'increase' ? round2(state.lBet * (1 + pct / 100)) : limboBase();
   }
 
   function afterResult(r, bet) {
@@ -1408,8 +1420,8 @@
     state.spam = { tiles: [], spent: 0 };
     state.m148 = { step: 0, base: cfg.mBaseBet, picks: [], shown: [] };
     state.lossRun = 0;
-    state.lBet = cfg.lBaseBet;
-    state.lAcund = { step: 0, base: cfg.lBaseBet };
+    state.lBet = limboBase();
+    state.lAcund = { step: 0, base: limboBase() };
     state.hunt = { placed: 0, spent: 0, best: 0, hit: false };
     state.cAcund = { step: 0, base: cfg.cBaseBet };
   }
@@ -1523,7 +1535,7 @@
     if (++sessDirty >= 25) saveSess();
 
     exportRows.push([sess.bets, new Date().toISOString(), cfg.mode, bet.phase === 'recovery' ? 'Acund Wager recovery (Mines Ladder)' : stratLabel(), bet.cond, bet.target,
-      r.amount, r.mult, net, sess.profit, r.betId || '', r.mines ? r.mines.map((m) => m + 1).join(' ') : r.result != null ? r.result : '']);
+      r.amount, r.mult, net, sess.profit, r.betId || '', r.mines ? r.mines.map((m) => m + 1).join(' ') : r.result != null ? r.result : '', gameName(bet.game || cfg.game)]);
     if (exportRows.length > EXPORT_LIMIT) exportRows.splice(0, exportRows.length - EXPORT_LIMIT);
     expDirty = true; saveExports(false);
 
@@ -2041,6 +2053,7 @@
         <div id="dab-cacund" class="dab-card">
           <div class="dab-ct">Cycle (auto cashout)</div>
           <div id="dab-csteps" class="dab-steps"></div>
+          <div id="dab-clast" class="dab-kv" style="display:none"><span id="dab-clastl"></span><span id="dab-clastv"></span></div>
           <div class="dab-kv"><span>Next round</span><span id="dab-cnext"></span></div>
         </div>
       </div>`;
@@ -2729,8 +2742,7 @@
     saveSess();
     cfg.game = game;
     saveCfg();
-    sess = sessions[game];
-    exportRows = exportsByGame[game];
+    // graph, stats and CSV are shared: nothing to swap
     $('sname').value = cfg[NK()] || '';
     renderSaved();
     renderRules();
@@ -2812,9 +2824,9 @@
   });
   function doReset() {
     sess = NEW_SESSION();
-    sessions[cfg.game] = sess;
+    for (const g of GAME_IDS) sessions[g] = sess;
     maxBetAll = 0; GM_setValue('maxBetAll', 0);
-    exportsByGame[cfg.game] = exportRows = [];
+    sharedExports.length = 0; // same list for every game
     expDirty = true; saveExports(true);
     if (isMines()) resetHeat();
     saveSess();
@@ -2825,7 +2837,7 @@
 
   $('export').addEventListener('click', async () => {
     await fetchBetNumbers();
-    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', isMines() || isDice() ? 'mines' : 'result'];
+    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', 'mines_or_result', 'game'];
     const cell = (v) => (typeof v === 'string' && /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const lines = [head.join(','), ...exportRows.map((r) => r.map(cell).join(','))];
     lines.push('', 'summary,value',
@@ -2835,7 +2847,7 @@
     if (exportRows.length < sess.bets) lines.push(`note,"Only the last ${exportRows.length} of ${sess.bets} bets are listed"`);
     const d = new Date(), pad = (n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}`;
-    download(`Originals Elevated ${gameName(cfg.game)} session ${stamp}.csv`, lines.join('\n'), 'text/csv');
+    download(`Originals Elevated session ${stamp}.csv`, lines.join('\n'), 'text/csv');
     log(`Exported ${num(exportRows.length, 0)} bets`, 'info');
   });
 
@@ -2864,8 +2876,8 @@
   $('cbtn').addEventListener('click', () => {
     readCrashInputs();
     const L = CR.live;
-    if (L && !L.settled && CR.phase === 'running') return manualCashout();
-    if (L && !L.settled) return;
+    if (L && !L.settled && !L.cashedAt && CR.phase === 'running') return manualCashout();
+    if (L && !L.settled && !L.cashedAt) return; // already in for the next round
     if (CR.want) { CR.want = null; return renderCrash(); } // cancel the waiting bet
     if (!isSim() && !crashTpl) return log('Place one Crash bet by hand on Stake first, so the script can learn it', 'warn');
     manualPlace(); // sent now if Stake is taking bets, otherwise at the next countdown
