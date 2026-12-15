@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.20.0
-// @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
+// @version      0.21.0
+// @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
 // @updateURL    https://raw.githubusercontent.com/Acund-git/originals-elevated/main/Originals-Elevated.user.js
@@ -25,7 +25,7 @@
    * learn how Stake sends a chat message. The panel starts once the page is ready.
    * ------------------------------------------------------------------ */
   const PAGE = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
-  const EARLY = { frames: [], handler: null };
+  const EARLY = { frames: [], handler: null, onMsg: null };
   function oeSeen(data, via, sock) {
     if (typeof data !== 'string' || !/^\s*[[{]/.test(data)) return;
     if (EARLY.handler) EARLY.handler(data, via, sock);
@@ -58,6 +58,18 @@
         return ws.apply(this, arguments);
       };
     }
+    // Incoming live messages (Crash rounds) from every websocket the page opens.
+    const OWS = PAGE.WebSocket;
+    if (OWS) {
+      const Hooked = function (...args) {
+        const sock = new OWS(...args);
+        try { sock.addEventListener('message', (ev) => { if (EARLY.onMsg) EARLY.onMsg(ev.data, sock); }); } catch (e) { /* ignore */ }
+        return sock;
+      };
+      Hooked.prototype = OWS.prototype;
+      for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Hooked[k] = OWS[k];
+      PAGE.WebSocket = Hooked;
+    }
   } catch (e) { /* the page can't be watched: chat can't be set up */ }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', main, { once: true });
@@ -71,7 +83,15 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.20.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.21.0';
+
+  const LIMBO_MUTATION = `
+    mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
+      limboBet(amount: $amount, multiplierTarget: $multiplierTarget, currency: $currency, identifier: $identifier) {
+        id amount payout payoutMultiplier currency
+        state { ... on CasinoGameLimbo { result multiplierTarget } }
+      }
+    }`;
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -112,7 +132,13 @@
   const WAGER_CHANCE = 99;  // Acund Wager mode: x1.00 — a win returns the bet, a loss costs it
   const TOP_UP = 10000000;  // simulation top up
   const EXPORT_LIMIT = 20000; // bets kept per game for Export CSV (saved across reloads)
-  const GAMES = [['dice', 'Dice'], ['mines', 'Mines']];
+  const GAMES = [['dice', 'Dice'], ['mines', 'Mines'], ['limbo', 'Limbo'], ['crash', 'Crash']];
+  const GAME_IDS = GAMES.map((g) => g[0]);
+  const gameName = (g) => (GAMES.find((x) => x[0] === g) || [0, g])[1];
+  const LIMBO_STRATS = [['custom', 'Custom'], ['acund', 'Acund 1.48x'], ['hunt', 'Payout hunt']];
+  const CRASH_STRATS = [['manual', 'Manual'], ['acund', 'Acund 1.48x']];
+  // Acund 1.48x for Limbo and Crash: target payout per step, bet = base × factor.
+  const X_ACUND = [{ factor: 1, x: 1.48 }, { factor: 1.5, x: 1.29 }, { factor: 2, x: 1.13 }];
   const TILES = 25;
   const PREHEAT = 16; // Mines heatmap: Rp 0 games to fill the heatmap after a fresh start, Reset or seed change
 
@@ -158,6 +184,18 @@
     currency: 'idr',      // wallet the bets are placed in
     simBalance: 10000000, // simulation credit (IDR)
     strategy: 'custom',
+    lStrat: 'custom',     // Limbo strategy
+    lBaseBet: 0,          // Limbo base bet (IDR)
+    lTarget: 2,           // Limbo Custom: target payout (x)
+    lOnWin: 'reset', lOnWinPct: 0, lOnLoss: 'reset', lOnLossPct: 100,
+    hTarget: 1000,        // Payout hunt: target payout (x)
+    hBet: 800,            // Payout hunt: target bet (IDR), reached in 4 steps
+    hPre: 400,            // Payout hunt: Rp 0 bets first
+    hStage: 200,          // Payout hunt: bets per stage
+    cStrat: 'manual',     // Crash strategy
+    cBaseBet: 0,          // Crash Acund 1.48x base bet (IDR)
+    cAmount: 0,           // Crash Manual: bet amount (IDR)
+    cAuto: 2,             // Crash Manual: auto cashout (x, 0 = off)
     baseBet: 0,           // IDR
     condition: 'above',
     target: 50.5,
@@ -209,12 +247,14 @@
   if (!Array.isArray(cfg.mLive)) cfg.mLive = [];
   if (!MINES_STRATS.some((m) => m[0] === cfg.mStrat)) cfg.mStrat = 'custom';
   if (!GAMES.some((g) => g[0] === cfg.game)) cfg.game = 'dice';
+  if (!LIMBO_STRATS.some((m) => m[0] === cfg.lStrat)) cfg.lStrat = 'custom';
+  if (!CRASH_STRATS.some((m) => m[0] === cfg.cStrat)) cfg.cStrat = 'manual';
   cfg.mMines = String(cfg.mMines);
   const saveCfg = () => GM_setValue('cfg', cfg);
 
   // Saved Stake Original Strategies, one list per game: { name: { rules } }
   const stratsByGame = { dice: GM_getValue('strats', {}), mines: GM_getValue('stratsMines', {}) };
-  const S = () => stratsByGame[cfg.game];
+  const S = () => stratsByGame[cfg.game === 'mines' ? 'mines' : 'dice']; // builder: Dice and Mines only
   const saveStrats = () => GM_setValue(cfg.game === 'mines' ? 'stratsMines' : 'strats', S());
   const RK = () => (cfg.game === 'mines' ? 'mStakeRules' : 'stakeRules');   // rules in the editor
   const NK = () => (cfg.game === 'mines' ? 'mStakeName' : 'stakeName');     // name in the editor
@@ -225,28 +265,27 @@
     bets: 0, wins: 0, losses: 0, wagered: 0, profit: 0, pts: [[0, 0]],
     streak: 0, maxWin: 0, maxLose: 0, peak: 0, trough: 0,
   });
-  const SESS_KEY = { dice: 'sess', mines: 'sessMines' };
+  const SESS_KEY = { dice: 'sess', mines: 'sessMines', limbo: 'sessLimbo', crash: 'sessCrash' };
   function loadSess(game) {
     const saved = GM_getValue(SESS_KEY[game], {});
     const x = Object.assign(NEW_SESSION(), saved);
     if (!('peak' in saved)) for (const p of x.pts) { x.peak = Math.max(x.peak, p[1]); x.trough = Math.min(x.trough, p[1]); }
     return x;
   }
-  const sessions = { dice: loadSess('dice'), mines: loadSess('mines') }; // each game has its own graph and records
+  const sessions = Object.fromEntries(GAME_IDS.map((g) => [g, loadSess(g)])); // each game has its own graph and records
   let sess = sessions[cfg.game];
   let sessDirty = 0;
   const saveSess = () => { GM_setValue(SESS_KEY[cfg.game], sess); sessDirty = 0; };
   let maxBetAll = Number(GM_getValue('maxBetAll', 0)) || 0; // biggest single bet in Dice or Mines (since Reset)
   // Every bet since Reset (last 20.000 per game), saved so it survives reloads (for Export CSV).
-  const EXP_KEY = { dice: 'expDice', mines: 'expMines' };
-  const exportsByGame = { dice: GM_getValue(EXP_KEY.dice, []), mines: GM_getValue(EXP_KEY.mines, []) };
+  const EXP_KEY = { dice: 'expDice', mines: 'expMines', limbo: 'expLimbo', crash: 'expCrash' };
+  const exportsByGame = Object.fromEntries(GAME_IDS.map((g) => [g, GM_getValue(EXP_KEY[g], [])]));
   let exportRows = exportsByGame[cfg.game];
   let expDirty = false, expSavedAt = 0;
   function saveExports(force) {
     if (!expDirty) return;
     if (!force && performance.now() - expSavedAt < 10000) return;
-    GM_setValue(EXP_KEY.dice, exportsByGame.dice);
-    GM_setValue(EXP_KEY.mines, exportsByGame.mines);
+    for (const g of GAME_IDS) GM_setValue(EXP_KEY[g], exportsByGame[g]);
     expDirty = false; expSavedAt = performance.now();
   }
   window.addEventListener('pagehide', () => saveExports(true));
@@ -286,6 +325,9 @@
     mstake: null,                                  // Mines Stake Original Strategy
     limited: false,                                // Max roll number counting down
     wager: { recovering: false, loss: 0, bonus: false, gain: 0, ladder: { tiles: [], spent: 0 } },
+    lBet: 0, lAcund: { step: 0, base: 0 }, lRes: [],          // Limbo
+    hunt: { placed: 0, spent: 0, best: 0, hit: false },       // Limbo Payout hunt
+    cAcund: { step: 0, base: 0 },                             // Crash Acund 1.48x
     stake: null,
     rollsSinceSeed: 0, seedAuto: false, seedPending: false, seedBusy: false,
     simBalance: 0, startedAt: 0, rttSum: 0, rttCount: 0,
@@ -296,13 +338,18 @@
   const isSim = () => cfg.mode === 'simulation';
   const isMines = () => cfg.game === 'mines';
   const minesN = () => Math.max(1, Math.min(24, parseInt(cfg.mMines, 10) || 3));
-  const isAcund = () => cfg.strategy === 'acund148';
-  const isWager = () => cfg.strategy === 'wager';
-  const isStake = () => cfg.strategy === 'stake';
+  const isDice = () => cfg.game === 'dice';
+  const isLimbo = () => cfg.game === 'limbo';
+  const isCrash = () => cfg.game === 'crash';
+  const isAcund = () => isDice() && cfg.strategy === 'acund148';
+  const isWager = () => isDice() && cfg.strategy === 'wager';
+  const isStake = () => isDice() && cfg.strategy === 'stake';
+  const lStratLabel = () => (LIMBO_STRATS.find((m) => m[0] === cfg.lStrat) || [0, cfg.lStrat])[1];
+  const cStratLabel = () => (CRASH_STRATS.find((m) => m[0] === cfg.cStrat) || [0, cfg.cStrat])[1];
   const isIdr = () => cfg.currency === 'idr';
   const walletName = () => cfg.currency.toUpperCase();
   const mStratLabel = () => (MINES_STRATS.find((m) => m[0] === cfg.mStrat) || [0, cfg.mStrat])[1];
-  const stratLabel = () => (isMines() ? (/^Mines/.test(mStratLabel()) ? mStratLabel() : `Mines ${mStratLabel()}`) : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
+  const stratLabel = () => (isLimbo() ? `Limbo ${lStratLabel()}` : isCrash() ? `Crash ${cStratLabel()}` : isMines() ? (/^Mines/.test(mStratLabel()) ? mStratLabel() : `Mines ${mStratLabel()}`) : (STRATEGIES.find((s) => s[0] === cfg.strategy) || [0, cfg.strategy])[1]);
   const usesPick = () => cfg.mStrat === 'custom' || cfg.mStrat === 'stake'; // strategies where you choose tiles
 
   /* ------------------------------------------------------------------ *
@@ -379,7 +426,7 @@
   async function lookupBetNumbers() {
     if (iidState === 'none') return;
     const pending = new Set();
-    for (const g of ['dice', 'mines']) for (const row of exportsByGame[g]) {
+    for (const g of GAME_IDS) for (const row of exportsByGame[g]) {
       const id = row[10];
       if (id && !/^\d+$/.test(id) && (iidTries[id] || 0) < 3) pending.add(id);
     }
@@ -397,7 +444,7 @@
         if (list.length < IID_PAGE) break; // reached the end of Stake's list
       }
       let changed = false;
-      for (const g of ['dice', 'mines']) for (const row of exportsByGame[g]) {
+      for (const g of GAME_IDS) for (const row of exportsByGame[g]) {
         if (row[10] && iidMap[row[10]]) { row[10] = iidMap[row[10]]; changed = true; }
       }
       for (const id of pending) iidTries[id] = (iidTries[id] || 0) + 1;
@@ -450,7 +497,7 @@
       const q = it.query || (pl && pl.query) || '';
       const op = it.operationName || (pl && pl.operationName) || ((q.match(/^\s*(?:mutation|query|subscription)\s+(\w+)/) || [])[1]) || '';
       const vars = it.variables || (pl && pl.variables);
-      if (!chatTpl && (q || op) && chatSeenNames.size < 60) {
+      if ((!chatTpl || (cfg.game === 'crash' && (!crashTpl || !crashCashTpl))) && (q || op) && chatSeenNames.size < 80) {
         const nm = (op || q.trim().split(/[\s({]/)[0] || '?') + (via === 'ws' ? ' (live)' : '');
         if (!chatSeenNames.has(nm)) { chatSeenNames.add(nm); log(`Seen request: ${nm}`, 'info'); }
       }
@@ -470,7 +517,7 @@
   }
   function latestBetNumber() {
     let best = null;
-    for (const g of ['dice', 'mines']) {
+    for (const g of GAME_IDS) {
       const rows = exportsByGame[g];
       for (let i = rows.length - 1; i >= 0; i--) {
         if (/^\d+$/.test(rows[i][10] || '')) { if (!best || rows[i][1] > best[1]) best = rows[i]; break; }
@@ -532,6 +579,264 @@
     renderChatInfo();
   }
   setInterval(() => chatTick(), 1000);
+
+  // --- Crash ------------------------------------------------------------------------
+  // Bets: learned from one Crash bet (and one cash out) you place by hand on Stake.
+  // Rounds: read from Stake's live messages (crash point = when the round ended).
+  // Your result follows from the crash point: crash point ≥ your cashout = win.
+  let crashTpl = GM_getValue('crashTpl', null);       // { via, frame, amount, cashout, ident, currency }
+  let crashCashTpl = GM_getValue('crashCashTpl', null); // { via, frame, ident }
+  const CR = {
+    phase: 'unknown', mult: 1, runAt: 0, endAt: 0, lastId: null, hist: [],
+    live: null,      // your bet in the current/next round
+    queued: false,   // Manual: bet waiting for the next betting window
+    sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
+  };
+  const BET_WINDOW = 4000; // ms after a crash in which a new bet still joins the next round
+  const findKeyPath = (o, re, path = [], depth = 0) => {
+    if (!o || typeof o !== 'object' || depth > 6) return null;
+    for (const k of Object.keys(o)) if (re.test(k)) return path.concat(k);
+    for (const [k, v] of Object.entries(o)) if (v && typeof v === 'object') { const r = findKeyPath(v, re, path.concat(k), depth + 1); if (r) return r; }
+    return null;
+  };
+  const setPath = (o, path, v) => { for (const k of path.slice(0, -1)) o = o[k]; o[path[path.length - 1]] = v; };
+  function learnCrash(data, via, sock) {
+    if (CR.sending) return;
+    let b;
+    try { b = typeof data === 'string' ? JSON.parse(data) : data; } catch (e) { return; }
+    for (const it of Array.isArray(b) ? b : [b]) {
+      if (!it || typeof it !== 'object') continue;
+      const pl = it.payload && typeof it.payload === 'object' ? it.payload : null;
+      const q = it.query || (pl && pl.query) || '';
+      const op = it.operationName || (pl && pl.operationName) || '';
+      const txt = q + ' ' + op;
+      if (/^\s*(query|subscription)\b/i.test(q) || !/crash/i.test(txt)) continue;
+      const vk = it.variables ? 'variables' : pl && pl.variables ? 'payload' : null;
+      if (!vk) continue;
+      const vars = vk === 'variables' ? it.variables : pl.variables;
+      const base = vk === 'variables' ? ['variables'] : ['payload', 'variables'];
+      const rel = (re) => { const r = findKeyPath(vars, re); return r ? base.concat(r) : null; };
+      if (via === 'ws') CR.sock = sock;
+      if (/cash\s*out|cashout/i.test(op) || /mutation\s+\w*cash\s*out/i.test(q) || (/cashout/i.test(q) && !rel(/^amount$/i))) {
+        if (!crashCashTpl) {
+          crashCashTpl = { via, frame: it, ident: rel(/identifier/i) };
+          GM_setValue('crashCashTpl', crashCashTpl);
+          log(`Crash cash out set up (${op || 'cashout'})`, 'info');
+        }
+        continue;
+      }
+      const amount = rel(/^amount$/i);
+      if (!amount) continue;
+      if (!crashTpl) {
+        crashTpl = { via, frame: it, amount, cashout: rel(/cash_?out/i), ident: rel(/identifier/i), currency: rel(/^currency$/i) };
+        GM_setValue('crashTpl', crashTpl);
+        log(`Crash bets set up (${op || 'crash bet'})${crashTpl.cashout ? '' : ': no auto cashout field seen'}`, 'info');
+      }
+    }
+  }
+  // Walk a live message for Crash round data.
+  function onLiveMsg(data, sock) {
+    if (cfg.game !== 'crash' || typeof data !== 'string' || data.indexOf('rash') < 0) return;
+    let o;
+    try { o = JSON.parse(data); } catch (e) { return; }
+    const seen = [];
+    (function walk(x, path, d) {
+      if (!x || typeof x !== 'object' || d > 9) return;
+      const keys = Object.keys(x);
+      const cp = keys.find((k) => /^crash_?point$/i.test(k));
+      const st = keys.find((k) => /^status$/i.test(k));
+      const mk = keys.find((k) => /^(multiplier|currentMultiplier)$/i.test(k));
+      if (cp || (st && mk)) seen.push({ cp: cp ? Number(x[cp]) : null, status: st ? String(x[st]) : '', mult: mk ? Number(x[mk]) : null, id: x.id || null, path });
+      for (const k of keys) if (x[k] && typeof x[k] === 'object') walk(x[k], path + '.' + k, d + 1);
+    })(o, '', 0);
+    if (!seen.length) {
+      const sig = Object.keys(o).join(',') + '|' + (o.payload && o.payload.data ? Object.keys(o.payload.data).join(',') : '');
+      if (CR.shapes.size < 6 && !CR.shapes.has(sig)) { CR.shapes.add(sig); log(`Crash message seen (no round data): ${sig.slice(0, 80)}`, 'info'); }
+      return;
+    }
+    for (const e of seen) {
+      const s = e.status.toLowerCase();
+      if (e.mult && e.mult >= 1 && isFinite(e.mult)) { CR.mult = e.mult; CR.wsMultAt = Date.now(); }
+      if (s) CR.wsStatusAt = Date.now();
+      if (/progress|running|start(ed)?$|active|flying/.test(s) && CR.phase !== 'running') { CR.phase = 'running'; CR.runAt = Date.now(); }
+      else if (/pending|starting|waiting|betting|countdown|idle/.test(s)) { if (CR.phase !== 'betting') CR.phase = 'betting'; }
+      const ended = e.cp != null && isFinite(e.cp) && e.cp >= 1 && (!s || /complete|crash|end|finish|over|bust/.test(s) || (CR.phase === 'running' && e.cp <= CR.mult + 0.01));
+      if (ended) { CR.lastWsEnd = Date.now(); onCrashEnd(e.cp, e.id); }
+    }
+  }
+  // Fallback when no live round data shows up: ask Stake for the latest finished round.
+  const CRASH_LIST = `query OECrashList { crashGameList(limit: 1, offset: 0) { id crashpoint } }`;
+  let crashPollBusy = false;
+  async function pollCrash() {
+    if (cfg.game !== 'crash' || CR.poll === 'off' || crashPollBusy) return;
+    if (Date.now() - CR.lastWsEnd < 30000) return; // live messages are working
+    crashPollBusy = true;
+    try {
+      const d = await gql({ query: CRASH_LIST });
+      const g = d && d.crashGameList && d.crashGameList[0];
+      if (g && g.id != null && g.crashpoint != null) {
+        if (CR.lastId == null) { CR.lastId = g.id; CR.phase = 'running'; } // first look: just remember it
+        else onCrashEnd(Number(g.crashpoint), g.id);
+      }
+    } catch (e) {
+      if (CR.poll === 'auto') log("Crash: can't read rounds from Stake yet. Keep the Crash page open; if this stays, send me a screenshot of the log", 'warn');
+      CR.poll = 'off';
+    }
+    crashPollBusy = false;
+  }
+  setInterval(pollCrash, 1500);
+
+  function onCrashEnd(point, id) {
+    const now = Date.now();
+    if (id != null && id === CR.lastId) return;
+    if (id == null && now - CR.endAt < 2500) return; // same round seen twice
+    CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point;
+    CR.hist.unshift(point); if (CR.hist.length > 12) CR.hist.length = 12;
+    const L = CR.live; // placed after the previous crash, so it played the round that just ended
+    if (L && !L.settled) { const at = L.cashedAt || L.cashout; crashSettle(L, at > 0 && point >= at, at, point); }
+    CR.live = null;
+    if (CR.queued && !CR.live) { CR.queued = false; manualPlace(); }
+    if (state.running && cfg.cStrat === 'acund' && !CR.live) setTimeout(crashAcundBet, 300);
+    renderCrash();
+  }
+
+  async function crashSend(amount, cashout) {
+    if (isSim()) return; // simulation: watch only
+    if (!crashTpl) throw new Error('place one Crash bet by hand on Stake first');
+    const frame = JSON.parse(JSON.stringify(crashTpl.frame));
+    setPath(frame, crashTpl.amount, toWallet(amount, state.rateRun || state.rate));
+    if (crashTpl.cashout) setPath(frame, crashTpl.cashout, cashout > 0 ? cashout : null);
+    if (crashTpl.ident) setPath(frame, crashTpl.ident, rid());
+    if (crashTpl.currency) setPath(frame, crashTpl.currency, cfg.currency);
+    CR.sending = true;
+    try {
+      if (crashTpl.via === 'ws') {
+        if (!CR.sock || CR.sock.readyState !== 1) throw new Error('Crash connection not open: place one bet by hand again');
+        if ('id' in frame) frame.id = 'oe' + Date.now();
+        CR.sock.send(JSON.stringify(frame));
+      } else await gql(frame);
+    } finally { CR.sending = false; }
+  }
+  // A new bet joins the next round if it's sent soon after a crash; otherwise it waits.
+  const inBetWindow = () => CR.phase === 'betting' && Date.now() - CR.endAt < BET_WINDOW;
+  async function crashBet(amount, cashout, extra) {
+    const L = Object.assign({ amount: round2(amount), cashout: cashout > 0 ? round2(cashout) : 0, settled: false, cashedAt: 0 }, extra || {});
+    CR.live = L;
+    try { await crashSend(L.amount, L.cashout); }
+    catch (e) { log('Crash bet failed: ' + (e.message || e), 'err'); if (CR.live === L) CR.live = null; renderCrash(); return false; }
+    if (isSim() && !state.running) cfg.simBalance = round2(cfg.simBalance - L.amount);
+    if (isSim() && state.running) state.simBalance = round2(state.simBalance - L.amount);
+    renderCrash();
+    return true;
+  }
+  function crashSettle(L, won, at, point) {
+    L.settled = true;
+    const mult = won ? at : 0;
+    const r = { amount: L.amount, wallet: 0, payout: round2(L.amount * mult), mult, won, result: point, betId: '' };
+    if (isSim()) {
+      if (state.running) state.simBalance = round2(state.simBalance + r.payout);
+      else { cfg.simBalance = round2(cfg.simBalance + r.payout); saveCfg(); }
+    } else setTimeout(refreshBalance, 1500);
+    record(r, { game: 'crash', cond: 'crash', target: L.cashout || 'manual', amount: L.amount, step: L.step });
+    if (L.step) acundAdvance(state.cAcund, won, cfg.cBaseBet);
+    if (state.running) {
+      if (cfg.stopProfit > 0 && state.profit >= cfg.stopProfit) stop('profit target reached');
+      else if (cfg.trailingStop > 0 && state.runPeak > 0 && state.profit <= state.runPeak - cfg.trailingStop) stop(`trailing stop (peak ${idr(state.runPeak)}, now ${signed(idr(state.profit), state.profit)})`);
+      else if (state.limited && cfg.maxBets <= 0) stop('max roll number reached');
+    }
+    render();
+  }
+
+  // Acund 1.48x on Crash: one bet per round, auto cashout 1.48x / 1.29x / 1.13x.
+  function crashAcundPlan() { const a = state.cAcund, st = X_ACUND[a.step]; return { amount: round2(a.base * st.factor), cashout: st.x, step: a.step + 1, base: a.base }; }
+  function crashAcundText() { const b = crashAcundPlan(); return `${idr(b.amount)}, cashout ${xMult(b.cashout)} (step ${b.step}, base ${idr(b.base)})`; }
+  function crashRunStart() {
+    CR.live = null; CR.queued = false;
+    log(inBetWindow() ? 'Crash: betting this round' : 'Crash: waiting for the next round', 'info');
+    if (inBetWindow()) crashAcundBet();
+    renderCrash();
+  }
+  function crashAcundBet() {
+    if (!state.running || cfg.cStrat !== 'acund' || CR.live) return;
+    const b = crashAcundPlan();
+    const worst = round2(state.profit - b.amount);
+    if (cfg.maxBet > 0 && b.amount > cfg.maxBet) return stop('next bet ' + idr(b.amount) + ' is above max bet');
+    if (cfg.stopLoss > 0 && worst < -cfg.stopLoss) return stop(`next bet ${idr(b.amount)} could cross stop-loss (${signed(idr(-cfg.stopLoss), -cfg.stopLoss)})`);
+    if (cfg.trailingStop > 0 && state.runPeak > 0 && worst <= state.runPeak - cfg.trailingStop) return stop(`next bet ${idr(b.amount)} could cross trailing stop`);
+    if (isSim() && b.amount > state.simBalance) return stop('not enough simulation balance');
+    crashBet(b.amount, b.cashout, { step: b.step, base: b.base });
+  }
+
+  // Manual
+  function manualPlace() {
+    const amt = round2(Math.max(0, cfg.cAmount || 0));
+    if (isSim() && amt > cfg.simBalance) return log('Not enough simulation balance', 'err');
+    crashBet(amt, cfg.cAuto, { manual: true });
+  }
+  async function manualCashout() {
+    const L = CR.live;
+    if (!L || L.settled || L.cashedAt || CR.phase !== 'running') return;
+    const at = round2(crashNow());
+    if (!isSim()) {
+      if (!crashCashTpl) return log('Cash out once by hand on Stake to set up this button', 'warn');
+      const frame = JSON.parse(JSON.stringify(crashCashTpl.frame));
+      if (crashCashTpl.ident) setPath(frame, crashCashTpl.ident, rid());
+      CR.sending = true;
+      try {
+        let res = null;
+        if (crashCashTpl.via === 'ws') {
+          if (!CR.sock || CR.sock.readyState !== 1) throw new Error('Crash connection not open');
+          if ('id' in frame) frame.id = 'oe' + Date.now();
+          CR.sock.send(JSON.stringify(frame));
+        } else res = await gql(frame);
+        const pm = res && findKeyPath(res, /^(payoutMultiplier|cashoutAt|multiplier)$/i);
+        let m = at;
+        if (pm) { let o = res; for (const k of pm) o = o[k]; if (Number(o) >= 1) m = Number(o); }
+        crashSettle(L, true, m, null);
+      } catch (e) { log('Cash out failed: ' + (e.message || e), 'err'); }
+      CR.sending = false;
+    } else { L.cashedAt = at; log(`Cashed out at ${xMult(at)} (counts if the round got there)`, 'info'); } // simulation: checked at the crash
+    renderCrash();
+  }
+  // Current multiplier: from Stake's live messages, or estimated from when the round started.
+  function crashNow() {
+    if (CR.phase !== 'running') return CR.mult;
+    if (Date.now() - CR.wsMultAt < 1500) return CR.mult;
+    return CR.runAt ? Math.max(1, Math.floor(100 * Math.exp(0.00006 * (Date.now() - CR.runAt))) / 100) : 1;
+  }
+
+  function renderCrash() {
+    if (!isCrash() || !panel) return;
+    const setup = isSim() ? 'Simulation: watching real rounds, no bets sent to Stake'
+      : !crashTpl ? 'Not set up: place one Crash bet by hand on Stake'
+      : !crashCashTpl && cfg.cStrat === 'manual' ? 'Bets ready. Cash out once by hand on Stake to set up Cash out'
+      : 'Crash ready';
+    $('csetup').textContent = setup;
+    // No live round status from Stake: assume the round starts ~6 s after the last crash.
+    if (CR.phase === 'betting' && Date.now() - CR.wsStatusAt > 3000 && Date.now() - CR.endAt > 6000) { CR.phase = 'running'; CR.runAt = CR.endAt + 6000; }
+    const running = CR.phase === 'running';
+    const est = crashNow();
+    const m = $('cmult');
+    m.textContent = CR.phase === 'unknown' ? '–' : xMult(running ? est : CR.hist[0] || 1);
+    m.style.color = running ? '#1fff20' : CR.phase === 'betting' ? '#ed4163' : '#fff';
+    const L = CR.live;
+    $('cstat').textContent = CR.phase === 'unknown' ? 'Waiting for the next round'
+      : running ? (L && L.cashedAt ? `Cashed out at ${xMult(L.cashedAt)}` : L && !L.settled ? `Your bet is live${L.cashout ? ', auto cashout ' + xMult(L.cashout) : ''}` : 'Round running')
+      : `Crashed at ${xMult(CR.hist[0] || 1)}` + (L && !L.settled ? ' · your bet is in for the next round' : '');
+    $('cres').innerHTML = chipsHtml(CR.hist, 2);
+    const btn = $('cbtn');
+    if (L && !L.settled && L.cashedAt) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Cashed out ' + xMult(L.cashedAt); }
+    else if (L && !L.settled && running) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
+    else if (L && !L.settled) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
+    else if (CR.queued) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Waiting for next round (tap to cancel)'; }
+    else { btn.className = 'dab-cbtn'; btn.textContent = inBetWindow() ? 'Bet' : 'Bet (next round)'; }
+    const amt = Number(cfg.cAmount) || 0, auto = Number(cfg.cAuto) || 0;
+    $('cwin').textContent = auto > 1 ? '+' + idr(round2(amt * (auto - 1))) : 'cash out by hand';
+    const a = state.cAcund;
+    $('csteps').innerHTML = X_ACUND.map((st, i) => `<div class="${i === a.step && state.running ? 'now' : ''}">${xMult(st.x)} · ${num(st.factor, 1)}×</div>`).join('');
+    $('cnext').textContent = state.running ? crashAcundText() : '–';
+  }
+  setInterval(() => { if (cfg.game === 'crash' && panel) renderCrash(); }, 200);
 
   function gmGetJson(url) {
     return new Promise((resolve, reject) => {
@@ -695,8 +1000,28 @@
 
   // One bet. Amounts are IDR. Simulation places a REAL 0-value bet (real result)
   // and applies your simulated IDR amount to the simulation balance.
+  async function placeLimbo(bet) {
+    if (bet.hunt) { // counted the moment it's sent, so parallel bets follow the stages
+      state.hunt.placed++;
+      state.hunt.spent = round2(state.hunt.spent + bet.amount);
+    }
+    const wallet = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
+    if (!isSim() && bet.amount > 0 && wallet <= 0) throw new Error('Bet too small after conversion');
+    const data = await betGql({
+      query: LIMBO_MUTATION,
+      variables: { amount: wallet, multiplierTarget: bet.target, currency: cfg.currency, identifier: rid() },
+    });
+    const d = data && data.limboBet;
+    if (!d || d.payoutMultiplier == null) throw new Error('Unexpected response');
+    const result = d.state && d.state.result != null ? Number(d.state.result) : null;
+    const won = result != null ? result >= bet.target : d.payoutMultiplier > 0;
+    const mult = won ? (d.payoutMultiplier > 0 ? d.payoutMultiplier : bet.mult) : 0;
+    return { amount: bet.amount, wallet, payout: round2(bet.amount * mult), mult, won, result, betId: betIdOf(d) };
+  }
+
   async function placeBet(bet) {
     if (bet.game === 'mines') return placeMines(bet);
+    if (bet.game === 'limbo') return placeLimbo(bet);
     const wallet = isSim() ? 0 : toWallet(bet.amount, state.rateRun);
     if (!isSim() && bet.amount > 0 && wallet <= 0) throw new Error('Bet too small after conversion');
 
@@ -791,7 +1116,32 @@
       mult: fields.length ? minesMult(m, fields.length) : 0, cond: `${m} mines`, target: fields.map((f) => f + 1).join(' ') }, extra || {});
   }
 
+  function limboBet(amount, target, extra) {
+    target = clamp(round2(target), 1.01, 1000000);
+    return Object.assign({ game: 'limbo', amount: round2(Math.max(0, amount)), target, mult: target, chance: 99 / target, cond: 'limbo' }, extra || {});
+  }
+  // Payout hunt: bet number i (0-based) → its stage and amount.
+  function huntStage(i) {
+    const pre = Math.max(0, Math.floor(cfg.hPre) || 0), per = Math.max(1, Math.floor(cfg.hStage) || 1);
+    if (i < pre) return { amount: 0, stage: 0, inStage: i, len: pre };
+    const j = i - pre, k = Math.floor(j / per);
+    const amount = k < 4 ? cfg.hBet * (k + 1) / 4 : cfg.hBet * Math.pow(1.5, k - 3);
+    return { amount: Math.round(amount), stage: k + 1, inStage: j % per, len: per }; // whole rupiah
+  }
+  function limboPlan() {
+    if (cfg.lStrat === 'hunt') {
+      const h = huntStage(state.hunt.placed);
+      return limboBet(h.amount, cfg.hTarget, { hunt: true, stage: h.stage });
+    }
+    if (cfg.lStrat === 'acund') {
+      const a = state.lAcund, st = X_ACUND[a.step];
+      return limboBet(a.base * st.factor, st.x, { step: a.step + 1, base: a.base });
+    }
+    return limboBet(state.lBet, cfg.lTarget);
+  }
+
   function planNext() {
+    if (isLimbo()) return limboPlan();
     if (isMines()) {
       if (cfg.mStrat === 'spam') {
         const sp = state.spam;
@@ -861,7 +1211,25 @@
     renderGrid();
   }
 
+  function limboAfter(r, bet) {
+    if (r.result != null) { state.lRes.unshift(r.result); if (state.lRes.length > 12) state.lRes.length = 12; }
+    if (bet.hunt) {
+      const h = state.hunt;
+      if (r.result != null) h.best = Math.max(h.best, r.result);
+      if (!h.hit && r.result != null && r.result >= cfg.hTarget) {
+        h.hit = true;
+        stop(`payout hunt hit ${xMult(r.result)} with ${idr(r.amount)} (hunt bet ${num(h.placed, 0)}, spent ${idr(h.spent)})`);
+      }
+      return;
+    }
+    if (bet.step) { acundAdvance(state.lAcund, r.won, cfg.lBaseBet); return; }
+    const mode = r.won ? cfg.lOnWin : cfg.lOnLoss;
+    const pct = r.won ? cfg.lOnWinPct : cfg.lOnLossPct;
+    state.lBet = mode === 'increase' ? round2(state.lBet * (1 + pct / 100)) : cfg.lBaseBet;
+  }
+
   function afterResult(r, bet) {
+    if (bet.game === 'limbo') return limboAfter(r, bet);
     if (bet.phase === 'recovery') return recoveryAfter(r, bet);
     if (bet.game === 'mines') {
       updateHeat(r, bet);
@@ -1003,10 +1371,20 @@
     state.spam = { tiles: [], spent: 0 };
     state.m148 = { step: 0, base: cfg.mBaseBet, picks: [], shown: [] };
     state.lossRun = 0;
+    state.lBet = cfg.lBaseBet;
+    state.lAcund = { step: 0, base: cfg.lBaseBet };
+    state.hunt = { placed: 0, spent: 0, best: 0, hit: false };
+    state.cAcund = { step: 0, base: cfg.cBaseBet };
   }
 
   const canMax = () => cfg.strategy === 'custom' && cfg.onWin === 'reset' && cfg.onLoss === 'reset';
   function workerCount() {
+    if (isCrash()) return 0; // Crash follows the rounds, no bet loop
+    if (isLimbo()) {
+      if (cfg.lStrat === 'hunt') return MAX_PARALLEL; // Payout hunt: always Max
+      if (cfg.lStrat === 'acund') return 1;
+      return cfg.speed === 'max' && cfg.lOnWin === 'reset' && cfg.lOnLoss === 'reset' ? MAX_PARALLEL : 1;
+    }
     if (isMines()) return 1; // one Mines game at a time
     if (isWager()) return state.wager.recovering ? 1 : MAX_PARALLEL; // wager: always Max, recovery ladder: one game at a time
     return cfg.speed === 'max' && canMax() ? MAX_PARALLEL : 1;
@@ -1017,6 +1395,25 @@
    * ------------------------------------------------------------------ */
 
   function validate() {
+    if (isLimbo()) {
+      if (cfg.lStrat === 'hunt') {
+        if (!(cfg.hTarget >= 1.01)) return 'Target payout must be at least 1.01x';
+        if (!(cfg.hBet > 0)) return 'Set a target bet';
+        if (!(cfg.hStage >= 1)) return 'Bets per stage must be at least 1';
+        if (cfg.hPre < 0) return 'Pre-roll cannot be negative';
+        return '';
+      }
+      if (cfg.lBaseBet < 0) return 'Base bet cannot be negative';
+      if (cfg.lStrat === 'custom' && !(cfg.lTarget >= 1.01 && cfg.lTarget <= 1000000)) return 'Target payout must be 1.01x–1.000.000x';
+      if (isSim() && !state.running && cfg.lBaseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
+      return '';
+    }
+    if (isCrash()) {
+      if (cfg.cStrat !== 'acund') return 'Manual: use the Bet button';
+      if (cfg.cBaseBet < 0) return 'Base bet cannot be negative';
+      if (!isSim() && !crashTpl) return 'Place one Crash bet by hand on Stake first, so the script can learn it';
+      return '';
+    }
     if (isMines()) {
       if (cfg.mStrat === 'spam') {
         if (!(cfg.mTarget > 0)) return 'Set a target profit';
@@ -1057,6 +1454,11 @@
       keepAwake(false);
       keepAliveAudio(false);
       if (reason) log('Stopped: ' + reason, 'warn');
+      if (isCrash()) { // Crash has no bet loop to finish the run
+        if (isSim()) cfg.simBalance = state.simBalance;
+        saveCfg(); saveSess(); saveExports(true);
+        try { writeForm(); } catch (e) { /* ignore */ }
+      }
     }
     render();
   }
@@ -1083,7 +1485,7 @@
     if (++sessDirty >= 25) saveSess();
 
     exportRows.push([sess.bets, new Date().toISOString(), cfg.mode, bet.phase === 'recovery' ? 'Acund Wager recovery (Mines Ladder)' : stratLabel(), bet.cond, bet.target,
-      r.amount, r.mult, net, sess.profit, r.betId || '', r.mines ? r.mines.map((m) => m + 1).join(' ') : '']);
+      r.amount, r.mult, net, sess.profit, r.betId || '', r.mines ? r.mines.map((m) => m + 1).join(' ') : r.result != null ? r.result : '']);
     if (exportRows.length > EXPORT_LIMIT) exportRows.splice(0, exportRows.length - EXPORT_LIMIT);
     expDirty = true; saveExports(false);
 
@@ -1266,7 +1668,11 @@
     updateVisibility();
     keepAwake(true);
 
-    const what = isMines()
+    const what = isLimbo()
+      ? (cfg.lStrat === 'hunt' ? `Limbo Payout hunt ${xMult(cfg.hTarget)}, target bet ${idr(cfg.hBet)}, pre-roll ${num(cfg.hPre, 0)}, ${num(cfg.hStage, 0)} per stage`
+        : cfg.lStrat === 'acund' ? `Limbo Acund 1.48x, base ${idr(cfg.lBaseBet)}` : `Limbo ${idr(cfg.lBaseBet)} @${xMult(cfg.lTarget)}`)
+      : isCrash() ? `Crash Acund 1.48x, base ${idr(cfg.cBaseBet)} (one bet per round)`
+      : isMines()
       ? (cfg.mStrat === 'spam' ? `Mines Ladder, ${minesN()} mines, target ${idr(cfg.mTarget)}`
         : cfg.mStrat === 'live' ? `Mines Live-Cooking, ${minesN()} mines, ${idr(cfg.mBaseBet)} per game`
         : cfg.mStrat === 'm148' ? `Mines 1.48x, ${minesN()} mines, base ${idr(cfg.mBaseBet)}`
@@ -1277,6 +1683,7 @@
       : `${cfg.condition} ${num(cfg.target, 4)} (${num(cfg.chance, 4)}%, ${xMult(multiplierFor(cfg.chance))})`;
     log(`Started (${isSim() ? 'simulation' : 'REAL'}): ${what}`, 'info');
     render();
+    if (isCrash()) { crashRunStart(); return; } // Crash follows Stake's rounds; stop() finishes up
 
     const done = new Promise((resolve) => { state.doneResolve = resolve; });
     ensureWorkers();
@@ -1314,6 +1721,21 @@
     ['mPick', 'Tile pick', 'select', [['manual', 'Manual'], ['heatmap', 'Heatmap']], { game: 'mines', mstrat: 'custom stake' }],
     ['mHeatN', 'Heatmap tiles', 'number', null, { game: 'mines', pick: 'heatmap', mstrat: 'custom stake' }],
     ['minesgrid', '', 'minesgrid', null, { game: 'mines' }],
+    ['lStrat', 'Strategy', 'select', LIMBO_STRATS, { game: 'limbo' }],
+    ['lBaseBet', 'Base bet (IDR)', 'number', null, { game: 'limbo', lstrat: 'custom acund' }],
+    ['lTarget', 'Target payout (x)', 'number', null, { game: 'limbo', lstrat: 'custom' }],
+    ['lOnWin', 'On win', 'select', ['reset', 'increase'], { game: 'limbo', lstrat: 'custom' }],
+    ['lOnWinPct', '↳ increase by %', 'number', null, { game: 'limbo', lstrat: 'custom' }],
+    ['lOnLoss', 'On loss', 'select', ['reset', 'increase'], { game: 'limbo', lstrat: 'custom' }],
+    ['lOnLossPct', '↳ increase by %', 'number', null, { game: 'limbo', lstrat: 'custom' }],
+    ['hTarget', 'Target payout (x)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['hBet', 'Target bet (IDR)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['hPre', 'Pre-roll (Rp 0 bets)', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['hStage', 'Bets per stage', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
+    ['limbobox', '', 'limbobox', null, { game: 'limbo' }],
+    ['cStrat', 'Strategy', 'select', CRASH_STRATS, { game: 'crash' }],
+    ['cBaseBet', 'Base bet (IDR)', 'number', null, { game: 'crash', cstrat: 'acund' }],
+    ['crashbox', '', 'crashbox', null, { game: 'crash' }],
     ['strategy', 'Strategy', 'select', STRATEGIES, { game: 'dice' }],
     ['baseBet', 'Base bet (IDR)', 'number', null, { game: 'dice', strat: 'custom acund stake' }],
     ['wagerBet', 'Wager bet (IDR)', 'number', null, { game: 'dice', strat: 'wager' }],
@@ -1335,13 +1757,13 @@
     ['maxBet', 'Max single bet (IDR, 0 = off)', 'number'],
     ['maxBets', 'Max roll number (0 = no limit)', 'number'],
     ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { game: 'dice', strat: 'custom' }],
-    ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number'],
+    ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number', null, { game: 'dice mines limbo' }],
     ['keepAlive', 'Keep alive with screen off (test)', 'select', [['off', 'Off'], ['on', 'On']]],
     ['chatOn', 'Send bet to chat (real mode, every 2–5 min)', 'select', [['on', 'On'], ['off', 'Off']]],
     ['chatInfo', '', 'chatinfo'],
     ['chatPhrases', 'Chat phrases (one per line)', 'textarea'],
   ];
-  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid', 'chatinfo'].includes(f[2]));
+  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid', 'chatinfo', 'limbobox', 'crashbox'].includes(f[2]));
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
   // The builder (Stake Original Strategy) shows for Dice or Mines when that game's strategy is "stake".
 
@@ -1354,6 +1776,31 @@
     .dab-ta{flex-direction:column;align-items:stretch}
     .dab-ta textarea{width:100%;background:#0f212e;color:#fff;border:1px solid #2f4553;border-radius:4px;padding:4px 6px;font:12px/1.4 system-ui,sans-serif;resize:vertical}
     .dab-chatrow{font-size:11px}
+    .dab-row.dab-xbox{display:block}
+    .dab-xbox .dab-kv label{flex:none}
+    .dab-card{background:#0f212e;border:1px solid #2f4553;border-radius:6px;padding:6px 8px;margin:5px 0}
+    .dab-ct{color:#8a9bab;font-size:11px;margin:3px 0}
+    .dab-kv{display:flex;justify-content:space-between;align-items:center;gap:6px;margin:3px 0;color:#b1bad3}
+    .dab-kv span:last-child{color:#fff}
+    .dab-steps{display:flex;gap:3px;margin:4px 0}
+    .dab-steps div{flex:1;text-align:center;border-radius:3px;padding:2px 0;font-size:10px;background:#2f4553;color:#8a9bab;white-space:nowrap;overflow:hidden}
+    .dab-steps div.done{background:#3b4d5c;color:#d5dceb}
+    .dab-steps div.now{background:#1475e1;color:#fff}
+    .dab-hbar{height:6px;background:#2f4553;border-radius:3px;overflow:hidden;margin:2px 0 4px}
+    .dab-hbar i{display:block;height:100%;width:0;background:#1475e1}
+    .dab-chips{display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 4px;min-height:18px}
+    .dab-chips span{border-radius:4px;padding:1px 6px;font-size:11px;background:#2f4553;color:#d5dceb}
+    .dab-chips span.w{background:#1fff20;color:#0f212e}
+    .dab-csetup{color:#feca57;font-size:11px;margin:2px 0 4px}
+    .dab-cround{background:#0f212e;border:1px solid #2f4553;border-radius:6px;padding:8px;text-align:center;margin:4px 0}
+    #dab-cmult{font-size:26px;font-weight:700;color:#fff;line-height:1.15}
+    #dab-cstat{color:#8a9bab;font-size:11px}
+    .dab-camt{display:flex;gap:3px;align-items:center}
+    .dab-camt input,#dab-cauto{width:90px;background:#0f212e;color:#fff;border:1px solid #2f4553;border-radius:4px;padding:3px 5px;font-size:12px}
+    .dab-camt button{background:#2f4553;color:#fff;border:0;border-radius:4px;padding:3px 7px;cursor:pointer}
+    .dab-cbtn{width:100%;margin:6px 0 2px;padding:9px 0;border:0;border-radius:6px;font-weight:700;font-size:14px;cursor:pointer;background:#1fff20;color:#05080a}
+    .dab-cbtn.wait{background:#2f4553;color:#b1bad3}
+    .dab-cbtn.cash{background:#feca57;color:#412402}
     .dab-chatrow .dab-info{flex:1;color:#feca57}
     .dab-chatrow button{background:#2f4553;color:#d5dceb;border:0;border-radius:4px;padding:3px 8px;font-size:11px;cursor:pointer}
     #dab-bubble{position:fixed;z-index:2147483647;width:52px;height:52px;border-radius:50%;display:none;
@@ -1447,7 +1894,7 @@
     #dab-logbox .win{color:#1fff20} #dab-logbox .loss{color:#ed4163}
     #dab-logbox .err{color:#ff9f43} #dab-logbox .warn{color:#feca57} #dab-logbox .info{color:#54a0ff}
     #dab-logbox td.msg{white-space:normal}
-    .dab-tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:0 0 8px}
+    .dab-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:0 0 8px}
     .dab-tabs button{padding:6px;border-radius:6px;background:#0f212e;border:1px solid #2f4553;color:#b1bad3;font-size:12px;cursor:pointer}
     .dab-tabs button.on{background:#213743;color:#fff;border-color:#54a0ff}
     .dab-tabs button:disabled{opacity:.6;cursor:default}
@@ -1490,7 +1937,7 @@
   };
 
   function fieldHtml([key, label, type, opts, show]) {
-    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}" data-game="${(show && show.game) || ''}" data-pick="${(show && show.pick) || ''}" data-mstrat="${(show && show.mstrat) || ''}" data-builder="${show && show.builder ? '1' : ''}"`;
+    const attrs = `data-mode="${(show && show.mode) || ''}" data-strat="${(show && show.strat) || ''}" data-wallet="${(show && show.wallet) || ''}" data-game="${(show && show.game) || ''}" data-pick="${(show && show.pick) || ''}" data-mstrat="${(show && show.mstrat) || ''}" data-lstrat="${(show && show.lstrat) || ''}" data-cstrat="${(show && show.cstrat) || ''}" data-builder="${show && show.builder ? '1' : ''}"`;
     if (type === 'minesgrid') {
       return `<div class="dab-row dab-minesbox" ${attrs}>
         <div class="dab-mhead"><span id="dab-mhint">Tap tiles to choose</span><span id="dab-mgames"></span></div>
@@ -1523,6 +1970,40 @@
           <textarea id="dab-imptext"></textarea>
           <input type="file" id="dab-impfile" accept=".json,application/json,text/plain">
           <div style="display:flex;gap:4px;justify-content:flex-end"><button data-b="doimport">Import</button><button data-b="cancelimport">Cancel</button></div>
+        </div>
+      </div>`;
+    }
+    if (type === 'limbobox') {
+      return `<div class="dab-row dab-xbox" ${attrs}>
+        <div id="dab-hunt" class="dab-card">
+          <div class="dab-ct">Hunt progress</div>
+          <div id="dab-hsteps" class="dab-steps"></div>
+          <div class="dab-kv"><span id="dab-hstage"></span><span id="dab-hcount"></span></div>
+          <div class="dab-hbar"><i id="dab-hfill"></i></div>
+          <div class="dab-kv"><span>Hunt bets</span><span id="dab-hbets"></span></div>
+          <div class="dab-kv"><span>Spent this hunt</span><span id="dab-hspent"></span></div>
+          <div class="dab-kv"><span>Best payout so far</span><span id="dab-hbest" style="color:#feca57"></span></div>
+          <div class="dab-kv"><span>If it hits now</span><span id="dab-hif" style="color:#1fff20"></span></div>
+        </div>
+        <div class="dab-kv"><span>Win chance</span><span id="dab-lchance"></span></div>
+        <div class="dab-ct">Last results</div><div id="dab-lres" class="dab-chips"></div>
+      </div>`;
+    }
+    if (type === 'crashbox') {
+      return `<div class="dab-row dab-xbox" ${attrs}>
+        <div id="dab-csetup" class="dab-csetup"></div>
+        <div class="dab-cround"><div id="dab-cmult">–</div><div id="dab-cstat">Waiting for the next round</div></div>
+        <div class="dab-ct">Last rounds</div><div id="dab-cres" class="dab-chips"></div>
+        <div id="dab-cman">
+          <div class="dab-kv"><span>Bet amount (IDR)</span><span class="dab-camt"><input id="dab-camt" type="number" step="any" min="0"><button id="dab-chalf">½</button><button id="dab-cdbl">x2</button></span></div>
+          <div class="dab-kv"><span>Auto cashout (x, 0 = off)</span><input id="dab-cauto" type="number" step="any" min="0"></div>
+          <div class="dab-kv"><span>Profit on win</span><span id="dab-cwin" style="color:#1fff20"></span></div>
+          <button id="dab-cbtn" class="dab-cbtn">Bet</button>
+        </div>
+        <div id="dab-cacund" class="dab-card">
+          <div class="dab-ct">Cycle (auto cashout)</div>
+          <div id="dab-csteps" class="dab-steps"></div>
+          <div class="dab-kv"><span>Next round</span><span id="dab-cnext"></span></div>
         </div>
       </div>`;
     }
@@ -1601,7 +2082,7 @@
   function readForm() {
     for (const [key, , type] of INPUTS) {
       const v = getField(key, type);
-      cfg[key] = type === 'number' ? (parseFloat(v) || 0) : v;
+      cfg[key] = type === 'number' ? (parseFloat(String(v).replace(',', '.')) || 0) : v;
     }
     cfg.target = round4(cfg.target); // target is the source of truth; chance follows it
     cfg.chance = chanceFromTarget(cfg.condition, cfg.target);
@@ -1655,12 +2136,13 @@
     const sv = $('strategy').value;
     const strat = sv === 'acund148' ? 'acund' : sv;
     const wallet = $('currency').value === 'idr' ? 'idr' : 'crypto';
-    const game = cfg.game, pick = $('mPick').value, mstrat = $('mStrat').value;
+    const game = cfg.game, pick = $('mPick').value, mstrat = $('mStrat').value, lstrat = $('lStrat').value, cstrat = $('cStrat').value;
     panel.querySelectorAll('.dab-row').forEach((row) => {
       const m = row.dataset.mode, s = row.dataset.strat, w = row.dataset.wallet, g = row.dataset.game, pk = row.dataset.pick;
-      const ms = row.dataset.mstrat;
+      const ms = row.dataset.mstrat, ls = row.dataset.lstrat, cs = row.dataset.cstrat;
       let show = (!m || m === mode) && (!s || s.split(' ').includes(strat)) && (!w || w === wallet) &&
-        (!g || g === game) && (!pk || pk === pick) && (!ms || ms.split(' ').includes(mstrat));
+        (!g || g.split(' ').includes(game)) && (!pk || pk === pick) && (!ms || ms.split(' ').includes(mstrat)) &&
+        (!ls || ls.split(' ').includes(lstrat)) && (!cs || cs.split(' ').includes(cstrat));
       if (row.dataset.builder) show = (game === 'dice' && strat === 'stake') || (game === 'mines' && mstrat === 'stake');
       row.style.display = show ? '' : 'none';
     });
@@ -1672,6 +2154,12 @@
     $('lbal').style.display = live ? '' : 'none';
     $('lstart').style.display = live ? '' : 'none';
     $('lgraphbox').style.display = live ? '' : 'none';
+    $('speed').closest('.dab-row').style.display = (game === 'dice' && strat === 'custom') || (game === 'limbo' && lstrat === 'custom') ? '' : 'none';
+    $('hunt').style.display = lstrat === 'hunt' ? '' : 'none';
+    $('cman').style.display = cstrat === 'manual' ? '' : 'none';
+    $('cacund').style.display = cstrat === 'acund' ? '' : 'none';
+    $('btn').style.display = game === 'crash' && cstrat === 'manual' ? 'none' : '';
+    $('seed').style.display = game === 'crash' ? 'none' : '';
     const chatOn = $('chatOn').value === 'on'; // phrases and status only when chat is On
     panel.querySelector('.dab-chatrow').style.display = chatOn ? '' : 'none';
     $('chatPhrases').closest('.dab-row').style.display = chatOn ? '' : 'none';
@@ -1713,7 +2201,11 @@
     const ping = state.rttCount ? num(Math.round(state.rttSum / state.rttCount), 0) + ' ms' : '–';
 
     let next = '–';
-    if (state.startedAt && state.stake) {
+    if (isCrash()) next = cfg.cStrat === 'acund' && state.running ? crashAcundText() : '–';
+    else if (isLimbo() && state.startedAt) {
+      const b = limboPlan();
+      next = `${idr(b.amount)} @${xMult(b.target)}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '') + (b.hunt ? ` (${b.stage ? 'stage ' + b.stage : 'pre-roll'})` : '');
+    } else if (state.startedAt && state.stake) {
       const b = planNext();
       next = b.game === 'mines'
         ? (b.waiting && b.live ? `${idr(b.amount)} once you pick tiles`
@@ -1751,7 +2243,7 @@
       <div class="dab-tile"><div>Longest lose streak</div><div style="color:#ed4163">${num(sess.maxLose, 0)}</div></div>
       <div class="dab-tile"><div>Highest profit</div><div style="color:#1fff20">${signed(idr(sess.peak), sess.peak)}</div></div>
       <div class="dab-tile"><div>Lowest loss</div><div style="color:#ed4163">${idr(sess.trough)}</div></div>
-      <div class="dab-tile" style="grid-column:1/3"><div>Highest bet (Dice + Mines)</div><div style="color:#feca57">${idr(maxBetAll)}</div></div>`;
+      <div class="dab-tile" style="grid-column:1/3"><div>Highest bet (all games)</div><div style="color:#feca57">${idr(maxBetAll)}</div></div>`;
 
     $('stats').innerHTML = `
       <span>Bets: ${num(sess.bets, 0)}</span><span>Streak: ${state.streak}</span>
@@ -1764,7 +2256,38 @@
 
     updateBalanceBox();
     renderSeedButton();
+    if (isLimbo()) renderLimbo();
+    if (isCrash()) renderCrash();
     drawGraphSoon();
+  }
+
+  function chipsHtml(list, okAt) {
+    return list.map((x) => `<span class="${okAt && x >= okAt ? 'w' : ''}">${xMult(x)}</span>`).join('');
+  }
+  function renderLimbo() {
+    const tgt = cfg.lStrat === 'hunt' ? cfg.hTarget : cfg.lStrat === 'acund' ? X_ACUND[state.lAcund.step].x : cfg.lTarget;
+    $('lchance').textContent = num(99 / Math.max(1.01, tgt || 1.01), 4) + '%';
+    $('lres').innerHTML = chipsHtml(state.lRes, tgt);
+    if (cfg.lStrat !== 'hunt') return;
+    const h = state.hunt, cur = huntStage(h.placed);
+    const pre = Math.max(0, Math.floor(cfg.hPre) || 0);
+    const steps = [];
+    if (pre > 0) steps.push([0, 'Pre']);
+    const lastShown = Math.max(6, cur.stage + 1);
+    for (let k = 1; k <= lastShown && steps.length < 7; k++) {
+      const a = k <= 4 ? cfg.hBet * k / 4 : cfg.hBet * Math.pow(1.5, k - 4);
+      if (k >= cur.stage - 4) steps.push([k, num(Math.round(a), 0)]);
+    }
+    $('hsteps').innerHTML = steps.map(([k, l]) => `<div class="${k < cur.stage ? 'done' : k === cur.stage ? 'now' : ''}">${l}</div>`).join('');
+    $('hstage').textContent = cur.stage === 0 ? 'Pre-roll · Rp 0' : `Stage ${cur.stage} · ${idr(cur.amount)}`;
+    $('hcount').textContent = `${num(cur.inStage, 0)} / ${num(cur.len, 0)} bets`;
+    $('hfill').style.width = Math.min(100, (cur.inStage / Math.max(1, cur.len)) * 100) + '%';
+    $('hbets').textContent = num(h.placed, 0) + (pre ? ` (${num(Math.min(h.placed, pre), 0)} pre-roll)` : '');
+    $('hspent').textContent = idr(h.spent);
+    $('hbest').textContent = h.best ? xMult(h.best) : '–';
+    const win = round2(cur.amount * (cfg.hTarget - 1) - h.spent);
+    $('hif').textContent = signed(idr(win), win);
+    $('hif').style.color = win >= 0 ? '#1fff20' : '#ed4163';
   }
 
   /* ---------- bet log (newest on top, last 50 rows) ---------- */
@@ -1777,7 +2300,7 @@
 
   function logBet(r, net) {
     const cls = r.won ? 'win' : 'loss';
-    const pay = r.hits && !r.won ? '💣' + (r.hits.length > 1 ? '×' + r.hits.length : '') : xMult(r.mult);
+    const pay = r.hits && !r.won ? '💣' + (r.hits.length > 1 ? '×' + r.hits.length : '') : r.result != null ? xMult(r.result) : xMult(r.mult);
     const tr = document.createElement('tr');
     if (r.betId) tr.title = 'Stake bet ID ' + fmtBetId(r.betId) + (r.mines && r.mines.length ? ' · mines on tiles ' + r.mines.map((m) => m + 1).join(', ') : '');
     tr.innerHTML = `<td class="c-n">${num(sess.bets, 0)}</td><td class="c-t">${clock()}</td><td class="c-b">${num(r.amount)}</td>` +
@@ -2177,7 +2700,7 @@
     updateConversions();
     renderGrid();
     render();
-    if (why) log(`Switched to ${game === 'mines' ? 'Mines' : 'Dice'} (${why})`, 'info');
+    if (why) log(`Switched to ${gameName(game)} (${why})`, 'info');
   }
   $('tabs').addEventListener('click', (e) => { const g = e.target.dataset && e.target.dataset.game; if (g) switchGame(g); });
 
@@ -2186,8 +2709,7 @@
   setInterval(() => {
     if (location.pathname === lastPath) return;
     lastPath = location.pathname;
-    if (/\/mines(\/|$)/.test(lastPath)) switchGame('mines', 'Mines page');
-    else if (/\/dice(\/|$)/.test(lastPath)) switchGame('dice', 'Dice page');
+    for (const g of GAME_IDS) if (new RegExp(`/${g}(/|$)`).test(lastPath)) { switchGame(g, `${gameName(g)} page`); break; }
   }, 1000);
 
   $('topup').addEventListener('click', () => {
@@ -2265,7 +2787,7 @@
 
   $('export').addEventListener('click', async () => {
     await fetchBetNumbers();
-    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', 'mines'];
+    const head = ['bet', 'time', 'mode', 'strategy', 'roll', 'target', 'bet_idr', 'payout', 'profit_idr', 'running_profit_idr', 'stake_bet_id', isMines() || isDice() ? 'mines' : 'result'];
     const cell = (v) => (typeof v === 'string' && /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const lines = [head.join(','), ...exportRows.map((r) => r.map(cell).join(','))];
     lines.push('', 'summary,value',
@@ -2275,7 +2797,7 @@
     if (exportRows.length < sess.bets) lines.push(`note,"Only the last ${exportRows.length} of ${sess.bets} bets are listed"`);
     const d = new Date(), pad = (n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}-${pad(d.getMinutes())}`;
-    download(`Originals Elevated ${isMines() ? 'Mines' : 'Dice'} session ${stamp}.csv`, lines.join('\n'), 'text/csv');
+    download(`Originals Elevated ${gameName(cfg.game)} session ${stamp}.csv`, lines.join('\n'), 'text/csv');
     log(`Exported ${num(exportRows.length, 0)} bets`, 'info');
   });
 
@@ -2285,8 +2807,31 @@
     renderChatInfo();
   });
   renderChatInfo();
-  EARLY.handler = learnChat;
-  for (const f of EARLY.frames.splice(0)) learnChat(f[0], f[1], f[2]);
+  EARLY.handler = (d, v, sk) => { learnChat(d, v, sk); learnCrash(d, v, sk); };
+  for (const f of EARLY.frames.splice(0)) EARLY.handler(f[0], f[1], f[2]);
+  EARLY.onMsg = onLiveMsg;
+
+  // Crash Manual controls
+  $('camt').value = cfg.cAmount; $('cauto').value = cfg.cAuto;
+  const readCrashInputs = () => {
+    cfg.cAmount = Math.max(0, parseFloat(String($('camt').value).replace(',', '.')) || 0);
+    cfg.cAuto = Math.max(0, parseFloat(String($('cauto').value).replace(',', '.')) || 0);
+    if (cfg.cAuto > 0 && cfg.cAuto < 1.01) cfg.cAuto = 1.01;
+    saveCfg(); renderCrash();
+  };
+  $('camt').addEventListener('change', readCrashInputs);
+  $('cauto').addEventListener('change', readCrashInputs);
+  $('chalf').addEventListener('click', () => { $('camt').value = round2((Number(cfg.cAmount) || 0) / 2); readCrashInputs(); });
+  $('cdbl').addEventListener('click', () => { $('camt').value = round2((Number(cfg.cAmount) || 0) * 2); readCrashInputs(); });
+  $('cbtn').addEventListener('click', () => {
+    readCrashInputs();
+    const L = CR.live;
+    if (L && !L.settled && CR.phase === 'running') return manualCashout();
+    if (L && !L.settled) return;
+    if (CR.queued) { CR.queued = false; return renderCrash(); }
+    if (!isSim() && !crashTpl) return log('Place one Crash bet by hand on Stake first, so the script can learn it', 'warn');
+    if (inBetWindow()) manualPlace(); else { CR.queued = true; renderCrash(); }
+  });
 
   // --- Minimized panel = small round button you can drag anywhere; tap opens the panel ---
   const bubble = document.createElement('div');
