@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.18.0
+// @version      0.19.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -11,6 +11,7 @@
 // @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      api.coingecko.com
 // @run-at       document-idle
 // ==/UserScript==
@@ -24,7 +25,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.18.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.19.0';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -144,6 +145,8 @@
     mLive: [],            // Live-Cooking: tiles you picked
     mStakeName: '',       // Mines Stake Original Strategy
     mStakeRules: [{ on: 'every', n: 1, of: 'losses', amt: 0, act: 'incBetPct', val: 100 }, { on: 'every', n: 1, of: 'wins', amt: 0, act: 'resetBet', val: 0 }],
+    chatOn: 'on',         // Send bet to chat (real mode only)
+    chatPhrases: 'Mantapp edd\nAhh skem lah ed\nHijaukan edd\nTing ka pliss ed\nGaspoll edd\nBismillah cuan ed\nIjo ijo ijoo ed\nSikat terus ed\nPelan pelan ed\nHoki dikit lah ed\nLanjutt ed\nGacor ed\nAyo naik lagi ed\nCuan tipis tipis ed\nSantuy dulu ed\nGaskeun edd\nSabar sabar ed\nJangan merah dong ed\nTolong ijoin ed\nSekali lagi ed\nMantul ed\nRejeki anak soleh ed\nPecah kan ed\nNanggung ed\nAyo balik modal ed\nKasih paham ed\nLumayan buat ngopi ed\nWaduh tipis ed\nGass terus jangan kendor ed\nSemoga hoki hari ini ed',
     stakeName: '',        // Stake Original Strategy: name in the editor
     stakeRules: [NEW_RULE(), Object.assign(NEW_RULE(), { of: 'wins', act: 'resetBet' })],
   };
@@ -373,6 +376,138 @@
     if (!res.ok || !json || (json.errors && json.errors.length)) throw new Error(errorText(json, res));
     return json.data;
   }
+
+  // --- Send bet to chat -------------------------------------------------------------
+  // The script learns how Stake sends a chat message (request + room) from one message
+  // you send by hand, then reuses it with "<phrase> casino:<bet number>".
+  const PAGE = (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+  let chatTpl = GM_getValue('chatTpl', null); // { via: 'http' | 'ws', frame, path }
+  let chatSocket = null, chatSending = false, chatNextAt = 0, chatLastPhrase = -1;
+  const MSG_KEYS = /^(message|text|content|body|msg)$/i;
+  function findMsgPath(o, path = []) {
+    if (!o || typeof o !== 'object') return null;
+    for (const [k, v] of Object.entries(o)) {
+      if (typeof v === 'string' && MSG_KEYS.test(k) && v.trim()) return path.concat(k);
+    }
+    for (const [k, v] of Object.entries(o)) {
+      if (v && typeof v === 'object') { const r = findMsgPath(v, path.concat(k)); if (r) return r; }
+    }
+    return null;
+  }
+  function learnChat(data, via, sock) {
+    if (chatSending) return;
+    let b;
+    try { b = typeof data === 'string' ? JSON.parse(data) : data; } catch (e) { return; }
+    for (const it of Array.isArray(b) ? b : [b]) {
+      if (!it || typeof it !== 'object') continue;
+      const q = it.query || (it.payload && it.payload.query) || '';
+      const vars = it.variables || (it.payload && it.payload.variables);
+      if (!/^\s*mutation/i.test(q) || !/chat|message/i.test(q) || !vars) continue;
+      const vp = findMsgPath(vars);
+      if (!vp) continue;
+      if (via === 'ws') chatSocket = sock;
+      if (chatTpl) return; // already set up (tap Re-learn to change the room)
+      const path = (it.variables ? ['variables'] : ['payload', 'variables']).concat(vp);
+      chatTpl = { via, frame: it, path };
+      GM_setValue('chatTpl', chatTpl);
+      log('Chat set up: bet messages will go to this chat room', 'info');
+      if (typeof renderChatInfo === 'function') renderChatInfo();
+      return;
+    }
+  }
+  (function hookChat() {
+    try {
+      const of = PAGE.fetch;
+      PAGE.fetch = function (input, init) {
+        try {
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (/graphql/i.test(url) && init && typeof init.body === 'string') learnChat(init.body, 'http');
+        } catch (e) { /* ignore */ }
+        return of.apply(this, arguments);
+      };
+      const XP = PAGE.XMLHttpRequest && PAGE.XMLHttpRequest.prototype;
+      if (XP) {
+        const oo = XP.open, os = XP.send;
+        XP.open = function (m, url) { this.__oeUrl = url; return oo.apply(this, arguments); };
+        XP.send = function (body) {
+          try { if (/graphql/i.test(this.__oeUrl || '') && typeof body === 'string') learnChat(body, 'http'); } catch (e) { /* ignore */ }
+          return os.apply(this, arguments);
+        };
+      }
+      const WP = PAGE.WebSocket && PAGE.WebSocket.prototype;
+      if (WP) {
+        const ws = WP.send;
+        WP.send = function (data) {
+          try { if (typeof data === 'string' && data.indexOf('utation') > 0) learnChat(data, 'ws', this); } catch (e) { /* ignore */ }
+          return ws.apply(this, arguments);
+        };
+      }
+    } catch (e) { /* the page can't be hooked: chat stays off */ }
+  })();
+  function latestBetNumber() {
+    let best = null;
+    for (const g of ['dice', 'mines']) {
+      const rows = exportsByGame[g];
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (/^\d+$/.test(rows[i][10] || '')) { if (!best || rows[i][1] > best[1]) best = rows[i]; break; }
+      }
+    }
+    return best ? best[10] : '';
+  }
+  function pickPhrase() {
+    const list = String(cfg.chatPhrases || '').split('\n').map((x) => x.trim()).filter(Boolean);
+    if (!list.length) return '';
+    let i = Math.floor(Math.random() * list.length);
+    if (list.length > 1 && i === chatLastPhrase) i = (i + 1 + Math.floor(Math.random() * (list.length - 1))) % list.length;
+    chatLastPhrase = i;
+    return list[i];
+  }
+  async function sendChatBet() {
+    const id = latestBetNumber(), phrase = pickPhrase();
+    if (!id || !phrase || !chatTpl) return;
+    const text = `${phrase} casino:${id}`;
+    const frame = JSON.parse(JSON.stringify(chatTpl.frame));
+    let o = frame;
+    for (const k of chatTpl.path.slice(0, -1)) o = o[k];
+    o[chatTpl.path[chatTpl.path.length - 1]] = text;
+    chatSending = true;
+    try {
+      if (chatTpl.via === 'ws') {
+        if (!chatSocket || chatSocket.readyState !== 1) throw new Error('chat connection not open (send one message by hand to reconnect)');
+        if ('id' in frame) frame.id = 'oe' + Date.now();
+        chatSocket.send(JSON.stringify(frame));
+      } else {
+        await gql(frame);
+      }
+      log(`Chat: ${text}`, 'info');
+    } catch (e) {
+      log(`Chat message failed: ${e.message}`, 'warn');
+    }
+    chatSending = false;
+  }
+  const chatReady = () => cfg.chatOn === 'on' && !isSim() && state.running && !!chatTpl;
+  function renderChatInfo() {
+    const el = document.getElementById('dab-chatInfo');
+    if (!el) return;
+    let t;
+    if (cfg.chatOn !== 'on') t = 'Chat: off';
+    else if (!chatTpl) t = 'Not set up: send one message by hand in the Indonesian chat room';
+    else if (isSim()) t = 'Chat: real mode only';
+    else if (!state.running) t = 'Chat ready: sends while running';
+    else {
+      const left = Math.max(0, Math.round((chatNextAt - Date.now()) / 1000));
+      t = `Next chat message in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+    }
+    el.textContent = t;
+  }
+  function chatTick() {
+    if (!chatReady()) { chatNextAt = 0; renderChatInfo(); return; }
+    const wait = () => Date.now() + (120 + Math.random() * 180) * 1000; // 2–5 minutes
+    if (!chatNextAt) chatNextAt = wait();
+    else if (Date.now() >= chatNextAt) { chatNextAt = wait(); sendChatBet(); }
+    renderChatInfo();
+  }
+  setInterval(() => chatTick(), 1000);
 
   function gmGetJson(url) {
     return new Promise((resolve, reject) => {
@@ -1168,8 +1303,11 @@
     ['speed', 'Speed', 'select', [['normal', 'Normal'], ['max', 'Max (5 at once)']], { game: 'dice', strat: 'custom' }],
     ['autoSeed', 'Auto change seed every (rolls, 0 = off)', 'number'],
     ['keepAlive', 'Keep alive with screen off (test)', 'select', [['off', 'Off'], ['on', 'On']]],
+    ['chatOn', 'Send bet to chat (real mode, every 2–5 min)', 'select', [['on', 'On'], ['off', 'Off']]],
+    ['chatInfo', '', 'chatinfo'],
+    ['chatPhrases', 'Chat phrases (one per line)', 'textarea'],
   ];
-  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid'].includes(f[2]));
+  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid', 'chatinfo'].includes(f[2]));
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
   // The builder (Stake Original Strategy) shows for Dice or Mines when that game's strategy is "stake".
 
@@ -1179,6 +1317,20 @@
       border-radius:10px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 6px 24px #0008}
     #dab-panel *{box-sizing:border-box}
     #dab-panel.min .dab-body{display:none}
+    .dab-ta{flex-direction:column;align-items:stretch}
+    .dab-ta textarea{width:100%;background:#0f212e;color:#fff;border:1px solid #2f4553;border-radius:4px;padding:4px 6px;font:12px/1.4 system-ui,sans-serif;resize:vertical}
+    .dab-chatrow{font-size:11px}
+    .dab-chatrow .dab-info{flex:1;color:#feca57}
+    .dab-chatrow button{background:#2f4553;color:#d5dceb;border:0;border-radius:4px;padding:3px 8px;font-size:11px;cursor:pointer}
+    #dab-bubble{position:fixed;z-index:2147483647;width:52px;height:52px;border-radius:50%;display:none;
+      align-items:center;justify-content:center;background:#1a2c38;color:#fff;border:3px solid #2f4553;
+      font:700 15px/1 system-ui,sans-serif;box-shadow:0 4px 14px #0008;touch-action:none;user-select:none;
+      -webkit-user-select:none;cursor:grab;--ring:#2f4553}
+    #dab-bubble.show{display:flex}
+    #dab-bubble.pos{border-color:#1fff20;--ring:#1fff20}
+    #dab-bubble.neg{border-color:#ed4163;--ring:#ed4163}
+    #dab-bubble.run::after{content:'';position:absolute;inset:-7px;border-radius:50%;border:2px solid var(--ring);animation:dabpulse 1.4s ease-out infinite;pointer-events:none}
+    @keyframes dabpulse{0%{transform:scale(.92);opacity:.9}100%{transform:scale(1.22);opacity:0}}
     #dab-head{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;
       background:#213743;border-radius:10px 10px 0 0;cursor:grab;font-weight:600;
       touch-action:none;user-select:none;-webkit-user-select:none}
@@ -1340,6 +1492,12 @@
         </div>
       </div>`;
     }
+    if (type === 'chatinfo') {
+      return `<div class="dab-row dab-chatrow" ${attrs}><span id="dab-chatInfo" class="dab-info"></span><button id="dab-chatlearn" title="Forget the chat room and learn it again">Re-learn</button></div>`;
+    }
+    if (type === 'textarea') {
+      return `<div class="dab-row dab-ta" ${attrs}><label>${label}</label><textarea id="dab-${key}" rows="5" spellcheck="false"></textarea></div>`;
+    }
     let ctl;
     if (type === 'select') ctl = `<select id="dab-${key}">${opts.map(optionHtml).join('')}</select>`;
     else if (type === 'info') ctl = `<span id="dab-${key}" class="dab-info"></span>`;
@@ -1499,6 +1657,7 @@
   }
 
   function render() {
+    try { if (bubble.classList.contains('show')) updateBubble(); } catch (e) { /* bubble not built yet */ }
     const btn = $('btn');
     btn.textContent = state.running ? 'STOP' : 'START';
     btn.classList.toggle('stop', state.running);
@@ -2083,11 +2242,67 @@
     log(`Exported ${num(exportRows.length, 0)} bets`, 'info');
   });
 
-  function toggleMin() {
-    panel.classList.toggle('min');
-    $('toggle').textContent = panel.classList.contains('min') ? '+' : '–';
-    if (!panel.classList.contains('min')) drawGraph();
+  $('chatlearn').addEventListener('click', () => {
+    chatTpl = null; GM_setValue('chatTpl', null);
+    log('Chat room forgotten: send one message by hand in the Indonesian chat room', 'warn');
+    renderChatInfo();
+  });
+  renderChatInfo();
+
+  // --- Minimized panel = small round button you can drag anywhere; tap opens the panel ---
+  const bubble = document.createElement('div');
+  bubble.id = 'dab-bubble';
+  bubble.textContent = 'OE';
+  bubble.title = 'Originals Elevated: tap to open, drag to move';
+  document.body.appendChild(bubble);
+  function placeBubble(left, top) {
+    const sz = bubble.offsetWidth || 52;
+    left = Math.max(4, Math.min(left, window.innerWidth - sz - 4));
+    top = Math.max(4, Math.min(top, window.innerHeight - sz - 4));
+    Object.assign(bubble.style, { left: left + 'px', top: top + 'px' });
   }
+  function updateBubble() {
+    bubble.classList.toggle('run', state.running);
+    bubble.classList.toggle('pos', sess.profit > 0);
+    bubble.classList.toggle('neg', sess.profit < 0);
+  }
+  function toggleMin() {
+    const min = !panel.classList.contains('min');
+    const hr = $('head').getBoundingClientRect(); // measure before the panel hides
+    panel.classList.toggle('min', min);
+    $('toggle').textContent = min ? '+' : '–';
+    panel.style.display = min ? 'none' : '';
+    bubble.classList.toggle('show', min);
+    if (min) {
+      const bp = GM_getValue('bubblePos', null);
+      if (bp) placeBubble(bp.left, bp.top);
+      else placeBubble(hr.right - 58, hr.top);
+      updateBubble();
+    } else drawGraph();
+  }
+  let bdrag = null;
+  bubble.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return;
+    const r = bubble.getBoundingClientRect();
+    bdrag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, left: r.left, top: r.top, moved: false };
+    bubble.setPointerCapture(e.pointerId);
+  });
+  bubble.addEventListener('pointermove', (e) => {
+    if (!bdrag || e.pointerId !== bdrag.id) return;
+    const dx = e.clientX - bdrag.sx, dy = e.clientY - bdrag.sy;
+    if (!bdrag.moved && Math.hypot(dx, dy) < 6) return;
+    bdrag.moved = true;
+    placeBubble(bdrag.left + dx, bdrag.top + dy);
+    e.preventDefault();
+  });
+  bubble.addEventListener('pointerup', (e) => {
+    if (!bdrag || e.pointerId !== bdrag.id) return;
+    const moved = bdrag.moved;
+    bdrag = null;
+    if (moved) { const r = bubble.getBoundingClientRect(); GM_setValue('bubblePos', { left: r.left, top: r.top }); }
+    else toggleMin();
+  });
+  bubble.addEventListener('pointercancel', () => { bdrag = null; });
 
   // --- Movable panel: drag the title bar; a quick tap still collapses/opens it ---
   function placePanel(left, top) {
@@ -2134,6 +2349,7 @@
   window.addEventListener('resize', () => {
     const pos = GM_getValue('pos', null);
     if (pos) placePanel(pos.left, pos.top);
+    if (bubble.classList.contains('show')) { const r = bubble.getBoundingClientRect(); placeBubble(r.left, r.top); }
     drawGraph();
   });
 
