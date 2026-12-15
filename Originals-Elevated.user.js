@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.23.0
+// @version      0.23.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.23.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -595,7 +595,7 @@
     phase: 'unknown', mult: 1, runAt: 0, endAt: 0, lastId: null, hist: [],
     live: null,      // your bet that Stake accepted (current or next round)
     want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
-    nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0, roundNo: 0,
+    nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0, roundNo: 0, lastMsgAt: 0,
     sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
   // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
@@ -661,6 +661,7 @@
       if (CR.shapes.size < 6 && !CR.shapes.has(sig)) { CR.shapes.add(sig); log(`Crash message seen (no round data): ${sig.slice(0, 80)}`, 'info'); }
       return;
     }
+    CR.lastMsgAt = Date.now();
     for (const e of seen) {
       const s = e.status.toLowerCase();
       if (e.mult && e.mult >= 1 && isFinite(e.mult)) { CR.mult = e.mult; CR.wsMultAt = Date.now(); }
@@ -700,7 +701,7 @@
     if (id != null && id === CR.lastId) return;
     if (id == null && now - CR.endAt < 2500) return; // same round seen twice
     CR.prevEndAt = CR.endAt;
-    CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point;
+    CR.lastId = id; CR.endAt = now; CR.phase = 'betting'; CR.mult = point; CR.lastMsgAt = now;
     CR.hist.unshift(point); if (CR.hist.length > 12) CR.hist.length = 12;
     const L = CR.live; // accepted after the previous crash, so it played the round that just ended
     if (L && !L.settled) { const at = L.cashedAt || L.cashout; crashSettle(L, at > 0 && point >= at, at, point); }
@@ -816,7 +817,9 @@
   async function manualCashout() {
     const L = CR.live;
     if (!L || L.settled || L.cashedAt || CR.phase !== 'running') return;
-    const at = round2(crashNow());
+    const now = crashNow();
+    if (now == null && isSim()) return log("Can't see the multiplier right now: wait for the next round", 'warn');
+    const at = round2(now || 1);
     if (!isSim()) {
       if (!crashCashTpl) return log('Cash out once by hand on Stake to set up this button', 'warn');
       const frame = JSON.parse(JSON.stringify(crashCashTpl.frame));
@@ -839,11 +842,21 @@
     renderCrash();
   }
   // Current multiplier: from Stake's live messages, or estimated from when the round started.
+  // null = unknown (no fresh start time): nothing is estimated then.
+  const MAX_EST_MS = 120000; // a normal round is shorter than this
   function crashNow() {
     if (CR.phase !== 'running') return CR.mult;
     if (Date.now() - CR.wsMultAt < 1500) return CR.mult;
-    return CR.runAt ? Math.max(1, Math.floor(100 * Math.exp(0.00006 * (Date.now() - CR.runAt))) / 100) : 1;
+    const t = Date.now() - CR.runAt;
+    if (!CR.runAt || t < 0 || t > MAX_EST_MS) return null;
+    return Math.max(1, Math.floor(100 * Math.exp(0.00006 * t)) / 100);
   }
+  // Forget the round state (page opened or back from the background): wait for Stake's next message.
+  function crashResetView() {
+    CR.phase = 'unknown'; CR.runAt = 0; CR.mult = 1; CR.wsMultAt = 0; CR.openSeen = 0;
+    try { if (panel) renderCrash(); } catch (e) { /* panel not built yet */ }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) crashResetView(); });
 
   function renderCrash() {
     if (!isCrash() || !panel) return;
@@ -853,17 +866,19 @@
       : 'Crash ready';
     $('csetup').textContent = setup;
     // No live round status from Stake: assume the round starts ~6 s after the last crash.
-    if (CR.phase === 'betting' && Date.now() - CR.wsStatusAt > 3000 && Date.now() - CR.endAt > 6000) { CR.phase = 'running'; CR.runAt = CR.endAt + 6000; CR.roundNo++; }
+    if (CR.phase === 'betting' && CR.endAt > 0 && Date.now() - CR.wsStatusAt > 3000 && Date.now() - CR.endAt > 6000) { CR.phase = 'running'; CR.runAt = CR.endAt + 6000; CR.roundNo++; }
+    // Stake usually sends round status but has gone quiet: don't keep counting on an old start.
+    if (CR.phase === 'running' && CR.wsStatusAt > 0 && Date.now() - CR.lastMsgAt > 15000) crashResetView();
     const running = CR.phase === 'running';
     const est = crashNow();
     const m = $('cmult');
-    m.textContent = CR.phase === 'unknown' ? '–' : xMult(running ? est : CR.hist[0] || 1);
+    m.textContent = CR.phase === 'unknown' || (running && est == null) ? '–' : xMult(running ? est : CR.hist[0] || 1);
     m.style.color = running ? '#1fff20' : CR.phase === 'betting' ? '#ed4163' : '#fff';
     crashCheckAuto();
     crashTryBet();
     const L = CR.live, open = betOpen();
     // Auto cashout passed on the running multiplier: show the win now (confirmed at the crash).
-    if (running && L && !L.settled && L.cashout > 0 && est >= L.cashout) L.autoPassed = true;
+    if (running && L && !L.settled && L.cashout > 0 && est != null && est >= L.cashout) L.autoPassed = true;
     const done = L && !L.settled && (L.cashedAt || L.autoPassed); // out of this round, waiting for the crash to confirm
     const R = CR.lastRes;
     const win = (m, n) => `<span style="color:#1fff20;font-weight:700">Cashed out at ${xMult(m)} · WIN +${idr(n)}</span>`;
@@ -884,7 +899,7 @@
     $('cres').innerHTML = chipsHtml(CR.hist, 2);
     const btn = $('cbtn');
     if (done && !CR.want) { btn.className = 'dab-cbtn'; btn.textContent = 'Bet (next round)'; } // cashed out: queue the next one
-    else if (L && !L.settled && running && !done) { btn.className = 'dab-cbtn cash'; btn.textContent = 'Cash out ' + xMult(est); }
+    else if (L && !L.settled && running && !done) { btn.className = 'dab-cbtn cash'; btn.textContent = est != null ? 'Cash out ' + xMult(est) : 'Cash out'; }
     else if (L && !L.settled && !done) { btn.className = 'dab-cbtn wait'; btn.textContent = 'Bet placed (next round)'; }
     else if (CR.want && cfg.cStrat === 'manual') { btn.className = 'dab-cbtn wait'; btn.textContent = open ? 'Placing bet…' : 'Waiting for next round (tap to cancel)'; }
     else { btn.className = 'dab-cbtn'; btn.textContent = open ? 'Bet' : 'Bet (next round)'; }
