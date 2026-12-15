@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.19.1
+// @version      0.20.0
 // @description  Dice and Mines control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -71,7 +71,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.19.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.20.0';
 
   const DICE_MUTATION = `
     mutation DiceRoll(
@@ -1170,9 +1170,17 @@
 
         // Safety checks BEFORE placing the bet. Bets still in flight count as if they all lose.
         if (cfg.maxBet > 0 && bet.amount > cfg.maxBet) { stop('next bet ' + idr(bet.amount) + ' is above max bet'); break; }
-        if (cfg.stopLoss > 0 && state.profit - (state.inflight + 1) * bet.amount < -cfg.stopLoss) {
-          if (state.inflight === 0) { stop('next bet ' + idr(bet.amount) + ' could pass stop-loss'); break; }
-          await sleep(20); continue;
+        // If this bet (and every bet still in flight) loses, would the run cross a limit?
+        const worst = round2(state.profit - (state.inflightAmt || 0) - bet.amount);
+        let limitHit = '';
+        if (cfg.stopLoss > 0 && worst < -cfg.stopLoss) limitHit = `stop-loss (${signed(idr(-cfg.stopLoss), -cfg.stopLoss)})`;
+        else if (cfg.trailingStop > 0 && state.runPeak > 0 && worst <= state.runPeak - cfg.trailingStop) {
+          const line = round2(state.runPeak - cfg.trailingStop);
+          limitHit = `trailing stop (${signed(idr(line), line)})`;
+        }
+        if (limitHit) {
+          if (state.inflight === 0) { stop(`next bet ${idr(bet.amount)} could cross ${limitHit}`); break; }
+          await sleep(20); continue; // wait for the bets in flight first
         }
         if (isSim()) {
           if (bet.amount > state.simBalance) { stop('not enough simulation balance'); break; }
@@ -1184,6 +1192,7 @@
 
         let r = null, errMsg = '';
         state.inflight++;
+        state.inflightAmt = round2((state.inflightAmt || 0) + bet.amount);
         try {
           const t0 = performance.now();
           r = await placeBet(bet);
@@ -1194,6 +1203,7 @@
           errMsg = e.message || String(e);
         }
         state.inflight--;
+        state.inflightAmt = state.inflight ? round2(state.inflightAmt - bet.amount) : 0;
 
         if (!r) {
           if (isSim()) state.simBalance = round2(state.simBalance + bet.amount); // give the reserve back
@@ -1248,7 +1258,7 @@
     if (!isMines() && cfg.strategy === 'custom' && cfg.speed === 'max' && !canMax()) log('Max speed needs a fixed bet: running at Normal', 'warn');
 
     Object.assign(state, {
-      running: true, inflight: 0, bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
+      running: true, inflight: 0, inflightAmt: 0, bets: 0, profit: 0, runPeak: 0, errors: 0, streak: 0,
       simBalance: cfg.simBalance, startedAt: performance.now(), rttSum: 0, rttCount: 0, rollsSinceSeed: 0, preheat: 0,
       limited: cfg.maxBets > 0,
     });
@@ -1662,6 +1672,9 @@
     $('lbal').style.display = live ? '' : 'none';
     $('lstart').style.display = live ? '' : 'none';
     $('lgraphbox').style.display = live ? '' : 'none';
+    const chatOn = $('chatOn').value === 'on'; // phrases and status only when chat is On
+    panel.querySelector('.dab-chatrow').style.display = chatOn ? '' : 'none';
+    $('chatPhrases').closest('.dab-row').style.display = chatOn ? '' : 'none';
     $('tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.game === game));
     const tag = $('modetag');
     tag.textContent = mode === 'sim' ? 'SIM' : 'REAL';
