@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.25.1
+// @version      0.26.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.25.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.26.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -974,18 +974,64 @@
     v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
     v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
     w(36, 'data'); v.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, (i % 2 ? 1 : -1) * 2, true); // tiny signal, not true silence
+    // 25 Hz hum: real signal (so Android counts it as playback) that phone speakers can't reproduce.
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(600 * Math.sin(2 * Math.PI * 25 * i / rate)), true);
     return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
   }
+  let keepAliveWanted = false, keepAliveLogAt = 0, artKey = '';
   function keepAliveAudio(on) {
     try {
-      if (on && cfg.keepAlive === 'on') {
-        if (!keepAliveEl) { keepAliveEl = new Audio(quietWavUrl()); keepAliveEl.loop = true; keepAliveEl.volume = 0.02; }
+      keepAliveWanted = !!(on && cfg.keepAlive === 'on');
+      if (keepAliveWanted) {
+        if (!keepAliveEl) {
+          keepAliveEl = new Audio(quietWavUrl()); keepAliveEl.loop = true; keepAliveEl.volume = 0.05;
+          // Interrupted (another app's sound, a call, the system): start it again.
+          keepAliveEl.addEventListener('pause', () => { if (keepAliveWanted && state.running) setTimeout(() => restartKeepAlive('paused'), 500); });
+          if ('mediaSession' in navigator) {
+            const ms = navigator.mediaSession;
+            const stopFromNotif = () => { if (state.running) { log('Stop tapped in the notification', 'info'); $('btn').click(); } };
+            try { ms.setActionHandler('pause', stopFromNotif); } catch (e) { /* ignore */ }
+            try { ms.setActionHandler('stop', stopFromNotif); } catch (e) { /* ignore */ }
+            try { ms.setActionHandler('play', () => restartKeepAlive('')); } catch (e) { /* ignore */ }
+          }
+        }
         keepAliveEl.play().catch(() => {});
-        if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Originals Elevated running' });
-      } else if (keepAliveEl) keepAliveEl.pause();
+        updateMediaInfo(true);
+      } else {
+        if (keepAliveEl) keepAliveEl.pause();
+        if ('mediaSession' in navigator) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
+        artKey = '';
+      }
     } catch (e) { /* not supported */ }
   }
+  function restartKeepAlive(why) {
+    if (!keepAliveWanted || !state.running || !keepAliveEl || !keepAliveEl.paused) return;
+    keepAliveEl.play().catch(() => {});
+    if (why && Date.now() - keepAliveLogAt > 60000) { keepAliveLogAt = Date.now(); log(`Keep-alive sound was ${why}, restarted`, 'warn'); }
+  }
+  // Media notification: "Originals Elevated running", game + strategy, OE picture with a green/red border.
+  function mediaArt(color) {
+    const c = document.createElement('canvas'); c.width = c.height = 96;
+    const g = c.getContext('2d');
+    g.fillStyle = '#1a2c38'; g.fillRect(0, 0, 96, 96);
+    g.strokeStyle = color; g.lineWidth = 10; g.strokeRect(5, 5, 86, 86);
+    g.fillStyle = '#ffffff'; g.font = 'bold 34px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('OE', 48, 50);
+    return c.toDataURL('image/png');
+  }
+  function updateMediaInfo(force) {
+    if (!keepAliveWanted || !('mediaSession' in navigator)) return;
+    const color = sess.profit > 0 ? '#1fff20' : sess.profit < 0 ? '#ed4163' : '#2f4553';
+    const sub = stratLabel().startsWith(gameName(cfg.game)) ? stratLabel() : `${gameName(cfg.game)} ${stratLabel()}`;
+    const key = color + sub;
+    if (!force && key === artKey) return;
+    artKey = key;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: 'Originals Elevated running', artist: sub,
+        artwork: [{ src: mediaArt(color), sizes: '96x96', type: 'image/png' }] });
+      navigator.mediaSession.playbackState = 'playing';
+    } catch (e) { /* not supported */ }
+  }
+  setInterval(() => { restartKeepAlive('stopped'); updateMediaInfo(false); }, 5000);
 
   // Keep the phone screen on while a run is going (if the browser supports it).
   let wakeLock = null;
