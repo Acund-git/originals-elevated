@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.27.1
+// @version      0.28.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.27.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.28.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -1004,8 +1004,15 @@
           .catch((e) => log(`Keep-alive: the browser refused to play the sound (${(e && e.name) || e}). Tap START again`, 'warn'));
         updateMediaInfo(true);
       } else {
-        if (keepAliveEl) keepAliveEl.pause();
-        if ('mediaSession' in navigator) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
+        if (keepAliveEl) { // drop the sound completely, so Android removes the media card
+          const el = keepAliveEl; keepAliveEl = null;
+          el.pause(); el.removeAttribute('src'); try { el.load(); } catch (e) { /* ignore */ }
+        }
+        if ('mediaSession' in navigator) {
+          const ms = navigator.mediaSession;
+          ms.metadata = null; ms.playbackState = 'none';
+          for (const a of ['pause', 'stop', 'play']) { try { ms.setActionHandler(a, null); } catch (e) { /* ignore */ } }
+        }
         artKey = '';
       }
     } catch (e) { /* not supported */ }
@@ -1029,7 +1036,9 @@
     if (!keepAliveWanted || !('mediaSession' in navigator)) return;
     const color = sess.profit > 0 ? '#1fff20' : sess.profit < 0 ? '#ed4163' : '#2f4553';
     const artName = sess.profit > 0 ? 'green' : sess.profit < 0 ? 'red' : 'grey';
-    const sub = stratLabel().startsWith(gameName(cfg.game)) ? stratLabel() : `${gameName(cfg.game)} ${stratLabel()}`;
+    const what = stratLabel().startsWith(gameName(cfg.game)) ? stratLabel() : `${gameName(cfg.game)} ${stratLabel()}`;
+    const p = Math.round(sess.profit);
+    const sub = `${what} · ${p > 0 ? '+' : p < 0 ? '−' : ''}${num(Math.abs(p), 0)}`; // session profit, no "Rp"
     const key = color + sub;
     if (!force && key === artKey) return;
     artKey = key;
@@ -1917,7 +1926,6 @@
     ['hStage', 'Bets per stage', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hRisk', 'Loss if no hit by end of stage 4', 'info', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hNoStop', 'No stop (restart after a hit)', 'select', [['off', 'Off'], ['on', 'On']], { game: 'limbo', lstrat: 'hunt' }],
-    ['huntcheck', '', 'huntcheck', null, { game: 'limbo', lstrat: 'hunt' }],
     ['limbobox', '', 'limbobox', null, { game: 'limbo' }],
     ['cStrat', 'Strategy', 'select', CRASH_STRATS, { game: 'crash' }],
     ['cBaseBet', 'Base bet (IDR)', 'number', null, { game: 'crash', cstrat: 'acund' }],
@@ -2530,7 +2538,6 @@
   }
   function renderLimbo() {
     renderHuntRisk();
-    if (cfg.lStrat === 'hunt') renderHuntCheck();
     const tgt = cfg.lStrat === 'hunt' ? cfg.hTarget : cfg.lStrat === 'acund' ? X_ACUND[state.lAcund.step].x : cfg.lTarget;
     $('lchance').textContent = num(99 / Math.max(1.01, tgt || 1.01), 4) + '%';
     $('lres').innerHTML = chipsHtml(state.lRes, tgt);
@@ -3083,17 +3090,6 @@
   EARLY.handler = (d, v, sk) => { learnChat(d, v, sk); learnCrash(d, v, sk); };
   for (const f of EARLY.frames.splice(0)) EARLY.handler(f[0], f[1], f[2]);
   EARLY.onMsg = onLiveMsg;
-
-  // Streak check controls
-  $('hplan').value = cfg.hPlan; $('hriskp').value = cfg.hRiskPct;
-  $('hctoggle').addEventListener('click', () => { cfg.hShowCheck = !cfg.hShowCheck; saveCfg(); renderHuntCheck(); });
-  const readHuntCheck = () => {
-    cfg.hPlan = Math.max(1, Math.floor(parseFloat($('hplan').value) || 500));
-    cfg.hRiskPct = Math.min(99, Math.max(0.01, parseFloat(String($('hriskp').value).replace(',', '.')) || 5));
-    saveCfg(); renderHuntCheck();
-  };
-  $('hplan').addEventListener('change', readHuntCheck);
-  $('hriskp').addEventListener('change', readHuntCheck);
 
   // Crash Manual controls
   $('camt').value = cfg.cAmount; $('cauto').value = cfg.cAuto;
