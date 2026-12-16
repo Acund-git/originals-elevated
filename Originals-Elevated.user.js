@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.27.0
+// @version      0.27.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.27.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.27.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -1016,6 +1016,7 @@
     if (why && Date.now() - keepAliveLogAt > 60000) { keepAliveLogAt = Date.now(); log(`Keep-alive sound was ${why}, restarted`, 'warn'); }
   }
   // Media notification: "Originals Elevated running", game + strategy, OE picture with a green/red border.
+  const ART_BASE = 'https://raw.githubusercontent.com/Acund-git/originals-elevated/main/assets/';
   function mediaArt(color) {
     const c = document.createElement('canvas'); c.width = c.height = 96;
     const g = c.getContext('2d');
@@ -1027,13 +1028,16 @@
   function updateMediaInfo(force) {
     if (!keepAliveWanted || !('mediaSession' in navigator)) return;
     const color = sess.profit > 0 ? '#1fff20' : sess.profit < 0 ? '#ed4163' : '#2f4553';
+    const artName = sess.profit > 0 ? 'green' : sess.profit < 0 ? 'red' : 'grey';
     const sub = stratLabel().startsWith(gameName(cfg.game)) ? stratLabel() : `${gameName(cfg.game)} ${stratLabel()}`;
     const key = color + sub;
     if (!force && key === artKey) return;
     artKey = key;
     try {
       navigator.mediaSession.metadata = new MediaMetadata({ title: 'Originals Elevated running', artist: sub,
-        artwork: [{ src: mediaArt(color), sizes: '96x96', type: 'image/png' }] });
+        // Kiwi/Chrome only load pictures from a web address: the 3 OE pictures live in the GitHub repo.
+        artwork: [{ src: `${ART_BASE}oe-${artName}.png`, sizes: '512x512', type: 'image/png' },
+          { src: mediaArt(color), sizes: '96x96', type: 'image/png' }] });
       navigator.mediaSession.playbackState = 'playing';
     } catch (e) { /* not supported */ }
   }
