@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.26.0
+// @version      0.27.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.26.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.27.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -196,6 +196,9 @@
     hPre: 400,            // Payout hunt: Rp 0 bets first
     hStage: 200,          // Payout hunt: bets per stage
     hNoStop: 'off',       // Payout hunt: on = after a hit, start again from the pre-roll
+    hPlan: 500,           // Streak check: planned hunts
+    hRiskPct: 5,          // Streak check: accepted chance of a wipe-out (%)
+    hShowCheck: false,    // Streak check: table shown
     cStrat: 'manual',     // Crash strategy
     cBaseBet: 0,          // Crash Acund 1.48x base bet (IDR)
     cAmount: 0,           // Crash Manual: bet amount (IDR)
@@ -298,6 +301,7 @@
   function saveExports(force) {
     if (!expDirty) return;
     if (!force && performance.now() - expSavedAt < 10000) return;
+    saveSess(); // stats and bet list are always saved together, so a reload can't split them
     GM_setValue(EXP_KEY, sharedExports);
     expDirty = false; expSavedAt = performance.now();
   }
@@ -967,7 +971,7 @@
   // Keep-alive: a looping, almost silent sound. Browsers usually don't freeze a tab that plays audio.
   let keepAliveEl = null;
   function quietWavUrl() {
-    const rate = 8000, n = rate; // 1 second
+    const rate = 4000, n = rate * 30; // 30 seconds: browsers only treat sounds over ~5 s as media playback
     const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
     const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
     w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
@@ -995,7 +999,9 @@
             try { ms.setActionHandler('play', () => restartKeepAlive('')); } catch (e) { /* ignore */ }
           }
         }
-        keepAliveEl.play().catch(() => {});
+        keepAliveEl.play()
+          .then(() => log('Keep-alive: sound playing, media notification requested', 'info'))
+          .catch((e) => log(`Keep-alive: the browser refused to play the sound (${(e && e.name) || e}). Tap START again`, 'warn'));
         updateMediaInfo(true);
       } else {
         if (keepAliveEl) keepAliveEl.pause();
@@ -1907,6 +1913,7 @@
     ['hStage', 'Bets per stage', 'number', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hRisk', 'Loss if no hit by end of stage 4', 'info', null, { game: 'limbo', lstrat: 'hunt' }],
     ['hNoStop', 'No stop (restart after a hit)', 'select', [['off', 'Off'], ['on', 'On']], { game: 'limbo', lstrat: 'hunt' }],
+    ['huntcheck', '', 'huntcheck', null, { game: 'limbo', lstrat: 'hunt' }],
     ['limbobox', '', 'limbobox', null, { game: 'limbo' }],
     ['cStrat', 'Strategy', 'select', CRASH_STRATS, { game: 'crash' }],
     ['cBaseBet', 'Base bet (IDR)', 'number', null, { game: 'crash', cstrat: 'acund' }],
@@ -1938,7 +1945,7 @@
     ['chatInfo', '', 'chatinfo'],
     ['chatPhrases', 'Chat phrases (one per line)', 'textarea'],
   ];
-  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid', 'chatinfo', 'limbobox', 'crashbox'].includes(f[2]));
+  const INPUTS = FIELDS.filter((f) => !['info', 'builder', 'minesgrid', 'chatinfo', 'limbobox', 'crashbox', 'huntcheck'].includes(f[2]));
   const LOCKED_WHILE_RUNNING = ['mode', 'currency', 'simBalance', 'mMines']; // everything else can change live
   // The builder (Stake Original Strategy) shows for Dice or Mines when that game's strategy is "stake".
 
@@ -1967,6 +1974,15 @@
     .dab-chips span{border-radius:4px;padding:1px 6px;font-size:11px;background:#2f4553;color:#d5dceb}
     .dab-chips span.w{background:#1fff20;color:#0f212e}
     .dab-csetup{color:#feca57;font-size:11px;margin:2px 0 4px}
+    .dab-hchead{cursor:pointer;margin:0}
+    .dab-hcin{width:80px;background:#1a2c38;color:#fff;border:1px solid #2f4553;border-radius:4px;padding:2px 5px;font-size:12px;text-align:right}
+    .dab-hcbig{background:#213743;border-radius:6px;padding:6px 8px;margin:5px 0}
+    .dab-hcv{color:#feca57;font-size:16px;font-weight:700}
+    .dab-hct{width:100%;border-collapse:collapse;font-size:11px;margin-top:4px}
+    .dab-hct th{color:#8a9bab;font-weight:400;text-align:right;padding:2px;border-bottom:1px solid #2f4553}
+    .dab-hct td{text-align:right;padding:2px;color:#fff}
+    .dab-hct th:first-child,.dab-hct td:first-child{text-align:left}
+    .dab-hct tr.you td{background:#213743;color:#feca57}
     .dab-cround{background:#0f212e;border:1px solid #2f4553;border-radius:6px;padding:8px;text-align:center;margin:4px 0}
     #dab-cmult{font-size:26px;font-weight:700;color:#fff;line-height:1.15}
     #dab-cstat{color:#8a9bab;font-size:11px}
@@ -2163,6 +2179,17 @@
         <div class="dab-kv"><span>Win chance</span><span id="dab-lchance"></span></div>
         <div class="dab-ct">Last results</div><div id="dab-lres" class="dab-chips"></div>
       </div>`;
+    }
+    if (type === 'huntcheck') {
+      return `<div class="dab-row dab-xbox" ${attrs}><div class="dab-card">
+        <div class="dab-kv dab-hchead" id="dab-hctoggle"><span id="dab-hcsum">Streak check</span><span id="dab-hcbtn" style="color:#54a0ff">▸ Show</span></div>
+        <div id="dab-hcbody">
+          <div class="dab-kv"><span>Planned hunts</span><input id="dab-hplan" type="number" min="1" step="1" class="dab-hcin"></div>
+          <div class="dab-kv"><span>Accepted risk (%)</span><input id="dab-hriskp" type="number" min="0.01" step="any" class="dab-hcin"></div>
+          <div class="dab-hcbig"><div id="dab-hcsugl" class="dab-ct"></div><div id="dab-hcsug" class="dab-hcv"></div><div id="dab-hcyou" class="dab-ct"></div></div>
+          <div class="dab-kv"><span>House edge</span><span id="dab-hcedge" style="color:#ed4163"></span></div>
+          <table class="dab-hct"><thead><tr><th>Losses in a row</th><th>Balance needed</th><th>Happens</th></tr></thead><tbody id="dab-hctab"></tbody></table>
+        </div></div></div>`;
     }
     if (type === 'crashbox') {
       return `<div class="dab-row dab-xbox" ${attrs}>
@@ -2448,8 +2475,58 @@
     const miss = Math.pow(1 - p, pre + 4 * per) * 100;
     $('hRisk').textContent = `${idr(cost)} (about ${miss < 1 ? num(miss, 2) : num(Math.round(miss), 0)}% of hunts)`;
   }
+  // Streak check: what an all-loss hunt costs, how often it happens, and a balance that matches your risk.
+  function huntLossBets(max) { // bets of a hunt that never hits (after the pre-roll), same rules as huntStage
+    const per = Math.max(1, Math.floor(cfg.hStage) || 1), T = Math.max(1.01, cfg.hTarget || 1.01);
+    const out = []; let spent = 0;
+    for (let i = 0; i < max; i++) {
+      const k = Math.floor(i / per);
+      const fixed = minBet(Math.round(k < 4 ? cfg.hBet * (k + 1) / 4 : cfg.hBet));
+      const a = Math.max(fixed, minBet(Math.ceil(spent / (T - 1))));
+      out.push(a); spent += a;
+      if (spent > 1e18) break;
+    }
+    return out;
+  }
+  function huntBalanceNow() {
+    if (isSim()) return state.running ? state.simBalance : cfg.simBalance;
+    if (state.balance == null) return null;
+    return isIdr() ? state.balance : state.rate > 0 ? state.balance * state.rate : null;
+  }
+  const fmtBig = (v) => (v >= 1e9 ? `Rp ${num(v / 1e9, 2)} miliar` : v >= 1e6 ? `Rp ${num(v / 1e6, v >= 1e8 ? 0 : 1)} juta` : idr(Math.round(v)));
+  const fmtOdds = (p) => (p <= 0 ? 'never' : p >= 0.5 ? 'most hunts' : `1 in ${num(Math.round(1 / p), 0)} hunts`);
+  function renderHuntCheck() {
+    const T = Math.max(1.01, cfg.hTarget || 1.01), q = 1 - Math.min(1, 0.99 / T);
+    const pre = Math.max(0, Math.floor(cfg.hPre) || 0);
+    const bets = huntLossBets(600);
+    const cum = []; bets.reduce((a, b, i) => (cum[i] = a + b), 0);
+    // needed(n): lose n in a row and still place bet n+1
+    const needed = (n) => (n < bets.length ? (n > 0 ? cum[n - 1] : 0) + bets[n] : Infinity);
+    const pAtLeast = (n) => Math.pow(q, pre + n); // a hunt reaches n losing paid bets
+    const bal = huntBalanceNow();
+    let cover = null;
+    if (bal != null) { cover = 0; while (cover + 1 < bets.length && needed(cover + 1) <= bal) cover++; if (needed(0) > bal) cover = -1; }
+    const H = Math.max(1, Math.floor(cfg.hPlan) || 1), risk = Math.min(0.99, Math.max(0.0001, (cfg.hRiskPct || 5) / 100));
+    const perHunt = 1 - Math.pow(1 - risk, 1 / H);
+    let N = 0; while (N < bets.length - 1 && pAtLeast(N + 1) > perHunt) N++;
+    $('hcsugl').textContent = `Suggested balance (survives ${N} losses in a row)`;
+    $('hcsug').textContent = needed(N) === Infinity ? 'too large to show' : fmtBig(needed(N));
+    if (cover != null && cover >= 0) {
+      const wipe = 1 - Math.pow(1 - pAtLeast(cover + 1), H);
+      $('hcyou').textContent = `Your balance ${fmtBig(bal)}: about ${wipe >= 0.995 ? 'certain' : num(wipe * 100, wipe < 0.1 ? 1 : 0) + '%'} chance of a wipe-out in ${num(H, 0)} hunts`;
+    } else $('hcyou').textContent = bal == null ? 'Your balance: not loaded yet' : 'Your balance is below the first bet';
+    let ew = 0;
+    for (let i = 0; i < bets.length; i++) { const pr = Math.pow(q, pre + i); if (pr < 1e-15) break; ew += bets[i] * pr; }
+    $('hcedge').textContent = `about −${fmtBig(ew * 0.01 * 100)} per 100 hunts`;
+    const rows = [...new Set([30, 40, 50, 60, 70, N, cover != null && cover > 0 ? cover : 30])].filter((n) => n > 0 && n < bets.length).sort((a, b) => a - b);
+    $('hctab').innerHTML = rows.map((n) => `<tr class="${n === cover ? 'you' : ''}"><td>${n}${n === cover ? ' (you)' : ''}</td><td>${fmtBig(needed(n))}</td><td>${fmtOdds(pAtLeast(n))}</td></tr>`).join('');
+    $('hcsum').textContent = cover == null ? 'Streak check' : cover < 0 ? 'Streak check: balance below the first bet' : `Streak check: covers about ${cover} losses`;
+    $('hcbtn').textContent = cfg.hShowCheck ? '▾ Hide' : '▸ Show';
+    $('hcbody').style.display = cfg.hShowCheck ? '' : 'none';
+  }
   function renderLimbo() {
     renderHuntRisk();
+    if (cfg.lStrat === 'hunt') renderHuntCheck();
     const tgt = cfg.lStrat === 'hunt' ? cfg.hTarget : cfg.lStrat === 'acund' ? X_ACUND[state.lAcund.step].x : cfg.lTarget;
     $('lchance').textContent = num(99 / Math.max(1.01, tgt || 1.01), 4) + '%';
     $('lres').innerHTML = chipsHtml(state.lRes, tgt);
@@ -3002,6 +3079,17 @@
   EARLY.handler = (d, v, sk) => { learnChat(d, v, sk); learnCrash(d, v, sk); };
   for (const f of EARLY.frames.splice(0)) EARLY.handler(f[0], f[1], f[2]);
   EARLY.onMsg = onLiveMsg;
+
+  // Streak check controls
+  $('hplan').value = cfg.hPlan; $('hriskp').value = cfg.hRiskPct;
+  $('hctoggle').addEventListener('click', () => { cfg.hShowCheck = !cfg.hShowCheck; saveCfg(); renderHuntCheck(); });
+  const readHuntCheck = () => {
+    cfg.hPlan = Math.max(1, Math.floor(parseFloat($('hplan').value) || 500));
+    cfg.hRiskPct = Math.min(99, Math.max(0.01, parseFloat(String($('hriskp').value).replace(',', '.')) || 5));
+    saveCfg(); renderHuntCheck();
+  };
+  $('hplan').addEventListener('change', readHuntCheck);
+  $('hriskp').addEventListener('change', readHuntCheck);
 
   // Crash Manual controls
   $('camt').value = cfg.cAmount; $('cauto').value = cfg.cAuto;
