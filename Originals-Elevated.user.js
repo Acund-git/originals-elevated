@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.28.0
+// @version      0.28.1
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.28.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.28.1';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -606,7 +606,7 @@
     want: null,      // a bet waiting to be sent: { amount, cashout, extra } — sent when Stake opens the next round
     nextTry: 0, trying: false, failLogged: 0, openSeen: 0, lastRes: null, prevEndAt: 0, roundNo: 0, lastMsgAt: 0,
     rates: GM_getValue('crashRates', []), fieldsLogged: false,
-    sock: null, shapes: new Set(), poll: 'auto', lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
+    sock: null, shapes: new Set(), lastWsEnd: 0, sending: false, wsStatusAt: 0, wsMultAt: 0,
   };
   // Without a countdown signal from Stake, guess: bets open 1,5 s after a crash, for ~5 s.
   const GUESS_OPEN = 1500, GUESS_CLOSE = 6500;
@@ -698,20 +698,30 @@
   // Fallback when no live round data shows up: ask Stake for the latest finished round.
   const CRASH_LIST = `query OECrashList { crashGameList(limit: 1, offset: 0) { id crashpoint } }`;
   let crashPollBusy = false;
+  const CP = { failSince: 0, nextAt: 0, warned: false, lastErr: '' };
   async function pollCrash() {
-    if (cfg.game !== 'crash' || CR.poll === 'off' || crashPollBusy) return;
+    if (cfg.game !== 'crash' || crashPollBusy) return;
     if (Date.now() - CR.lastWsEnd < 30000) return; // live messages are working
+    if (Date.now() < CP.nextAt) return;              // backing off after failures
     crashPollBusy = true;
     try {
       const d = await gql({ query: CRASH_LIST });
       const g = d && d.crashGameList && d.crashGameList[0];
-      if (g && g.id != null && g.crashpoint != null) {
-        if (CR.lastId == null) { CR.lastId = g.id; CR.phase = 'running'; } // first look: just remember it
-        else onCrashEnd(Number(g.crashpoint), g.id);
-      }
+      if (!g || g.id == null || g.crashpoint == null) throw new Error('no round in the answer');
+      if (CP.warned) log('Crash: reading rounds again', 'info');
+      CP.failSince = 0; CP.warned = false; CP.nextAt = 0;
+      if (CR.lastId == null) { CR.lastId = g.id; CR.phase = 'running'; } // first look: just remember it
+      else onCrashEnd(Number(g.crashpoint), g.id);
     } catch (e) {
-      if (CR.poll === 'auto') log("Crash: can't read rounds from Stake yet. Keep the Crash page open; if this stays, send me a screenshot of the log", 'warn');
-      CR.poll = 'off';
+      // Never give up: retry every 1,5 s, then every 5 s; warn once after 30 s of failures.
+      const now = Date.now();
+      if (!CP.failSince) CP.failSince = now;
+      CP.lastErr = String((e && e.message) || e || 'unknown error').slice(0, 140);
+      if (now - CP.failSince >= 10000) CP.nextAt = now + 5000;
+      if (!CP.warned && now - CP.failSince >= 30000) {
+        CP.warned = true;
+        log(`Crash: can't read rounds from Stake (${CP.lastErr}). Still trying; send me a screenshot if this stays`, 'warn');
+      }
     }
     crashPollBusy = false;
   }
@@ -1405,7 +1415,6 @@
         const what = `${xMult(r.result)} with ${idr(r.amount)} (hunt bet ${num(h.placed, 0)}, spent ${idr(h.spent)})`;
         if (cfg.hNoStop === 'on') { // keep hunting: start over from the pre-roll
           state.hunt = { placed: 0, spent: 0, best: 0, hit: false, hits: (h.hits || 0) + 1 };
-          log(`Payout hunt hit ${what}: hunt restarted`, 'info');
           setTimeout(ensureWorkers, 0); // back to Max speed for the pre-roll
         } else stop(`payout hunt hit ${what}`);
       }
