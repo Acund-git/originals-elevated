@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Originals Elevated
 // @namespace    originals-elevated
-// @version      0.28.1
+// @version      0.29.0
 // @description  Dice, Mines, Limbo and Crash control panel for Stake Originals. Uses your logged-in Stake session.
 // @match        https://stake1022.com/*
 // @include      /^https:\/\/([^/]*\.)?stake\d*\.[a-z.]+\/.*$/
@@ -83,7 +83,7 @@
 
   // Stake requests only ever go to the Stake site you are on (same origin).
   const API = location.origin + '/_api/graphql';
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.28.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '0.29.0';
 
   const LIMBO_MUTATION = `
     mutation LimboBet($amount: Float!, $multiplierTarget: Float!, $currency: CurrencyEnum!, $identifier: String!) {
@@ -172,7 +172,7 @@
   const NO_VALUE_ACTIONS = ['switch', 'resetBet', 'resetChance', 'stop'];
   const DICE_ONLY_ACTIONS = ['incChancePct', 'decChancePct', 'addChance', 'subChance', 'setChance', 'switch', 'resetChance'];
   const MINES_ACTIONS = ACTIONS.filter((a) => !DICE_ONLY_ACTIONS.includes(a[0]));
-  const MINES_STRATS = [['custom', 'Custom'], ['spam', 'Mines Ladder'], ['m148', 'Mines 1.48x'], ['live', 'Live-Cooking'], ['stake', 'Stake Original Strategy']];
+  const MINES_STRATS = [['custom', 'Custom'], ['spam', 'Mines Ladder'], ['m148', 'Mines 1.48x'], ['live', 'Live-Cooking'], ['s30', '30 streak challenge'], ['stake', 'Stake Original Strategy']];
   const LIVE_MIN_SCORE = 6; // Live-Cooking: only tiles this long without a bomb can be picked
   const M148_STEPS = [{ factor: 1, tiles: 3 }, { factor: 1.5, tiles: 2 }, { factor: 2, tiles: 1 }];
   const M148_TIE = 5; // Mines 1.48x bets only when exactly this many tiles share the top heatmap score
@@ -229,6 +229,9 @@
     mOnWin: 'reset', mOnWinPct: 0, mOnLoss: 'reset', mOnLossPct: 100,
     mPick: 'manual',      // 'manual' (your tiles) or 'heatmap' (greenest tiles)
     mHeatN: 5,            // heatmap: how many tiles
+    mRank: 1,             // heatmap rank: 1 = highest scores, 2 = start from the 2nd highest, … (up to 5)
+    s30Tiles: 2,          // 30 streak challenge: tiles to open
+    s30Target: 30,        // 30 streak challenge: wins in a row to finish
     mSelected: [6, 8, 12, 16, 18], // manual tiles (0–24)
     mStrat: 'custom',     // Mines strategy: 'custom', 'spam', 'm148' or 'stake'
     mTarget: 1000,        // Mines Ladder: target profit per win (IDR)
@@ -340,6 +343,7 @@
     preheat: 0, heatGen: 0, // Mines pre-heat games left; heat generation (changes on every heatmap reset)
     spam: { tiles: [], spent: 0 },                 // Mines Ladder
     m148: { step: 0, base: 0, picks: [], shown: [] }, // Mines 1.48x (shown = last chosen tiles, kept outlined)
+    s30: null,                                     // 30 streak challenge
     mstake: null,                                  // Mines Stake Original Strategy
     limited: false,                                // Max roll number counting down
     wager: { recovering: false, loss: 0, bonus: false, gain: 0, ladder: { tiles: [], spent: 0 } },
@@ -1257,14 +1261,18 @@
   }
 
   // Mines: which tiles to play this game.
+  const heatRank = () => clamp(Math.floor(cfg.mRank) || 1, 1, 5);
+  // Heatmap: n tiles, starting at the given rank (1 = longest without a bomb). Ties at random.
+  function heatPicks(n, rank) {
+    const order = heat.since.map((c, i) => [c, Math.random(), i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+    const from = clamp(rank - 1, 0, TILES - n);
+    return order.slice(from, from + n).map((x) => x[2]).sort((a, b) => a - b);
+  }
+  const s30Tiles = () => clamp(Math.floor(cfg.s30Tiles) || 1, 1, TILES - minesN());
   function minesPicks() {
     const maxK = TILES - minesN();
-    if (cfg.mPick === 'heatmap') {
-      const n = clamp(Math.floor(cfg.mHeatN) || 1, 1, maxK);
-      // longest without a bomb first; ties at random
-      const order = heat.since.map((c, i) => [c, Math.random(), i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-      return order.slice(0, n).map((x) => x[2]).sort((a, b) => a - b);
-    }
+    if (cfg.mStrat === 's30') return heatPicks(s30Tiles(), heatRank());
+    if (cfg.mPick === 'heatmap') return heatPicks(clamp(Math.floor(cfg.mHeatN) || 1, 1, maxK), heatRank());
     return cfg.mSelected.filter((i) => i >= 0 && i < TILES).slice(0, maxK);
   }
 
@@ -1347,6 +1355,7 @@
         return minesBet(round2(m.base * st.factor), m.picks, { step: m.step + 1, base: m.base, waiting: !m.picks.length, wantTiles: st.tiles });
       }
       if (cfg.mStrat === 'live') return minesBet(round2(cfg.mBaseBet), cfg.mLive.slice(), { waiting: !cfg.mLive.length, live: true });
+      if (cfg.mStrat === 's30') { const c = state.s30 || (state.s30 = newS30(1)); return minesBet(round2(c.bet), previewPicks(), { s30: true }); }
       if (!state.lastPicks.length) state.lastPicks = cfg.mPick === 'heatmap' ? previewPicks() : minesPicks();
       return minesBet(round2(cfg.mStrat === 'stake' ? state.mstake.bet : state.mBet), state.lastPicks);
     }
@@ -1426,6 +1435,28 @@
     state.lBet = mode === 'increase' ? round2(state.lBet * (1 + pct / 100)) : limboBase();
   }
 
+  // 30 streak challenge: every win → next bet = bet × multiplier. One loss → recovery bet that wins back
+  // the loss plus what that round would have won; if it wins, carry on as if the lost round had won
+  // (the streak keeps counting). Two losses in a row → a new challenge from the base bet.
+  function newS30(no) { return { no, bet: cfg.mBaseBet, streak: 0, lost: false, lostBet: 0, net: 0 }; }
+  const s30Target = () => Math.max(1, Math.floor(cfg.s30Target) || 30);
+  function s30After(r, bet) {
+    const c = state.s30, m = bet.mult;
+    c.net = round2(c.net + (r.won ? r.payout - r.amount : -r.amount));
+    if (r.won) {
+      c.bet = round2((c.lost ? c.lostBet : bet.amount) * m);
+      c.lost = false; c.lostBet = 0;
+      c.streak++;
+      if (c.streak >= s30Target()) stop(`30 streak challenge done: ${c.streak} wins (challenge #${c.no}, ${signed(idr(c.net), c.net)})`);
+    } else if (c.lost) {
+      log(`Challenge #${c.no} ended: 2 losses in a row at streak ${c.streak} (${signed(idr(c.net), c.net)}). New challenge from ${idr(cfg.mBaseBet)}`, 'warn');
+      state.s30 = newS30(c.no + 1);
+    } else {
+      c.lost = true; c.lostBet = bet.amount;
+      c.bet = m > 1 ? round2(bet.amount * m / (m - 1)) : bet.amount;
+    }
+  }
+
   function afterResult(r, bet) {
     if (bet.game === 'limbo') return limboAfter(r, bet);
     if (bet.phase === 'recovery') return recoveryAfter(r, bet);
@@ -1463,6 +1494,8 @@
           cfg.mLive = cfg.mLive.filter((t) => !r.mines.includes(t) && t !== r.hit);
           if (cfg.mLive.length < before) { saveCfg(); log(`Bombed tile removed: ${cfg.mLive.length} tiles left`, 'warn'); }
         }
+      } else if (cfg.mStrat === 's30') {
+        s30After(r, bet);
       } else if (cfg.mStrat === 'stake') {
         stakeAfter(r, state.mstake, cfg.mStakeRules, true);
       } else {
@@ -1568,6 +1601,7 @@
     state.mstake = newMStake();
     state.spam = { tiles: [], spent: 0 };
     state.m148 = { step: 0, base: cfg.mBaseBet, picks: [], shown: [] };
+    state.s30 = newS30(1);
     state.lossRun = 0;
     state.lBet = limboBase();
     state.lAcund = { step: 0, base: limboBase() };
@@ -1621,6 +1655,13 @@
       }
       if (cfg.mStrat === 'live') {
         if (cfg.mBaseBet < 0) return 'Base bet cannot be negative';
+        if (isSim() && !state.running && cfg.mBaseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
+        return '';
+      }
+      if (cfg.mStrat === 's30') {
+        if (cfg.mBaseBet < 0) return 'Base bet cannot be negative';
+        if (!(cfg.s30Tiles >= 1 && cfg.s30Tiles <= TILES - minesN())) return `Tiles to open: 1–${TILES - minesN()}`;
+        if (!(cfg.s30Target >= 1)) return 'Target streak must be at least 1';
         if (isSim() && !state.running && cfg.mBaseBet > cfg.simBalance) return 'Base bet is bigger than simulation balance';
         return '';
       }
@@ -1728,7 +1769,7 @@
         //  - Mines 1.48x: wait until exactly 5 tiles share the highest score, then pick 3 / 2 / 1 of them at random
         if (isMines()) {
           let bg = null;
-          if (usesPick() && cfg.mPick === 'heatmap') {
+          if ((usesPick() && cfg.mPick === 'heatmap') || cfg.mStrat === 's30') {
             if (heat.games === 0 && state.preheat === 0) {
               state.preheat = PREHEAT;
               log(`Pre-heat started (${PREHEAT} games at Rp 0)`, 'info');
@@ -1877,7 +1918,8 @@
       ? (cfg.mStrat === 'spam' ? `Mines Ladder, ${minesN()} mines, target ${idr(cfg.mTarget)}`
         : cfg.mStrat === 'live' ? `Mines Live-Cooking, ${minesN()} mines, ${idr(cfg.mBaseBet)} per game`
         : cfg.mStrat === 'm148' ? `Mines 1.48x, ${minesN()} mines, base ${idr(cfg.mBaseBet)}`
-        : `Mines ${mStratLabel()}, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles` : `${minesPicks().length} tiles`}`)
+        : cfg.mStrat === 's30' ? `Mines 30 streak challenge, ${minesN()} mines, ${s30Tiles()} tiles @${xMult(minesMult(minesN(), s30Tiles()))}, base ${idr(cfg.mBaseBet)}, target ${s30Target()}, heatmap rank ${heatRank()}`
+        : `Mines ${mStratLabel()}, ${minesN()} mines, ${cfg.mPick === 'heatmap' ? `heatmap ${minesPicks().length} tiles${heatRank() > 1 ? ', rank ' + heatRank() : ''}` : `${minesPicks().length} tiles`}`)
       : isWager() ? `Acund Wager mode (${idr(cfg.wagerBet)} at 99%)`
       : isAcund() ? 'Acund 1.48x'
       : isStake() ? `Stake strategy${cfg.stakeName ? ' "' + cfg.stakeName + '"' : ''} (${cfg.stakeRules.length} rules)`
@@ -1913,7 +1955,9 @@
     ['mStrat', 'Strategy', 'select', MINES_STRATS, { game: 'mines' }],
     ['mMines', 'Mines', 'select', Array.from({ length: 24 }, (_, i) => String(i + 1)), { game: 'mines' }],
     ['mTarget', 'Target profit (IDR)', 'number', null, { game: 'mines', mstrat: 'spam' }],
-    ['mBaseBet', 'Base bet (IDR)', 'number', null, { game: 'mines', mstrat: 'custom m148 live stake' }],
+    ['mBaseBet', 'Base bet (IDR)', 'number', null, { game: 'mines', mstrat: 'custom m148 live s30 stake' }],
+    ['s30Tiles', 'Tiles to open', 'number', null, { game: 'mines', mstrat: 's30' }],
+    ['s30Target', 'Target streak (wins)', 'number', null, { game: 'mines', mstrat: 's30' }],
     ['mLiveMax', 'Max tiles', 'number', null, { game: 'mines', mstrat: 'live' }],
     ['mOnWin', 'On win', 'select', ['reset', 'increase'], { game: 'mines', mstrat: 'custom' }],
     ['mOnWinPct', '↳ increase by %', 'number', null, { game: 'mines', mstrat: 'custom' }],
@@ -1921,6 +1965,7 @@
     ['mOnLossPct', '↳ increase by %', 'number', null, { game: 'mines', mstrat: 'custom' }],
     ['mPick', 'Tile pick', 'select', [['manual', 'Manual'], ['heatmap', 'Heatmap']], { game: 'mines', mstrat: 'custom stake' }],
     ['mHeatN', 'Heatmap tiles', 'number', null, { game: 'mines', pick: 'heatmap', mstrat: 'custom stake' }],
+    ['mRank', 'Heatmap rank (1–5)', 'number', null, { game: 'mines' }],
     ['minesgrid', '', 'minesgrid', null, { game: 'mines' }],
     ['lStrat', 'Strategy', 'select', LIMBO_STRATS, { game: 'limbo' }],
     ['lBaseBet', 'Base bet (IDR)', 'number', null, { game: 'limbo', lstrat: 'custom acund' }],
@@ -2370,6 +2415,7 @@
       if (row.dataset.builder) show = (game === 'dice' && strat === 'stake') || (game === 'mines' && mstrat === 'stake');
       row.style.display = show ? '' : 'none';
     });
+    $('mRank').closest('.dab-row').style.display = game === 'mines' && (mstrat === 's30' || ((mstrat === 'custom' || mstrat === 'stake') && pick === 'heatmap')) ? '' : 'none';
     const rec = game === 'dice' && sv === 'wager' && state.wager.recovering;
     if (rec) panel.querySelector('.dab-minesbox').style.display = '';
     const live = mstrat === 'live' && !rec;
@@ -2435,6 +2481,7 @@
         ? (b.waiting && b.live ? `${idr(b.amount)} once you pick tiles`
           : b.waiting ? `${idr(b.amount)}, ${b.wantTiles} tile${b.wantTiles > 1 ? 's' : ''} (step ${b.step}) when 5 tiles tie`
           : `${idr(b.amount)}, ${b.fields.length} tiles @${xMult(b.mult)}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '') +
+            (b.s30 && state.s30 ? ` (${state.s30.lost ? 'recovery, ' : ''}streak ${state.s30.streak}/${s30Target()})` : '') +
             (b.ladder ? `, spent ${idr(b.spent || 0)}` : ''))
         : `${idr(b.amount)} @${xMult(b.mult)} ${b.cond === 'above' ? 'over' : 'under'}` + (b.step ? ` (step ${b.step}, base ${idr(b.base)})` : '');
     }
@@ -2446,6 +2493,9 @@
       status = `<span class="full" style="color:#54a0ff">Waiting: ${g.tiles.length} tiles tied at ${g.max}</span>`;
     } else if (state.running && isMines() && cfg.mStrat === 'live' && !cfg.mLive.length) {
       status = `<span class="full" style="color:#54a0ff">No tiles chosen: playing Rp 0</span>`;
+    } else if (isMines() && cfg.mStrat === 's30' && state.startedAt && state.s30) {
+      const c = state.s30;
+      status = `<span class="full" style="color:${c.lost ? '#feca57' : '#54a0ff'}">Challenge #${c.no}: streak ${c.streak}/${s30Target()}${c.lost ? ' · recovery bet' : ''} · ${signed(idr(c.net), c.net)}</span>`;
     } else if (isMines() && cfg.mStrat === 'spam' && state.startedAt)
       status = `<span class="full" style="color:#54a0ff">Ladder: ${state.spam.tiles.length} tiles, spent ${idr(state.spam.spent)}</span>`;
     if (!status && !isMines() && isWager()) {
@@ -2790,7 +2840,7 @@
 
   let previewCache = null;
   function previewPicks() { // heatmap picks shown between games (stable until the heatmap changes)
-    const key = heat.since.join(',') + '|' + cfg.mHeatN + '|' + cfg.mMines;
+    const key = heat.since.join(',') + '|' + cfg.mHeatN + '|' + cfg.mMines + '|' + cfg.mRank + '|' + cfg.mStrat + '|' + cfg.s30Tiles;
     if (!previewCache || previewCache.key !== key) previewCache = { key, picks: minesPicks() };
     return previewCache.picks;
   }
@@ -2800,7 +2850,7 @@
     const rec = recView();
     const picks = played || (rec ? state.wager.ladder.tiles : cfg.mStrat === 'spam' ? state.spam.tiles : cfg.mStrat === 'm148' ? (state.m148.picks.length ? state.m148.picks : state.m148.shown)
       : cfg.mStrat === 'live' ? cfg.mLive
-      : cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
+      : cfg.mStrat === 's30' || cfg.mPick === 'heatmap' ? previewPicks() : cfg.mSelected);
     $('grid').querySelectorAll('.dab-tile2').forEach((el) => {
       const i = +el.dataset.t;
       const [bg, fg] = heatStyle(i);
@@ -2815,7 +2865,7 @@
     $('mgames').textContent = `${num(heat.games, 0)} games`;
     $('mhint').textContent = rec ? 'Recovery ladder (Mines Ladder)' : cfg.mStrat === 'spam' ? 'Ladder tiles (random)' : cfg.mStrat === 'm148' ? 'Bets when 5 tiles tie'
       : cfg.mStrat === 'live' ? `Tap tiles with ${LIVE_MIN_SCORE}+ (max ${liveMax()})`
-      : cfg.mPick === 'heatmap' ? `Picks ${k} longest without bomb` : 'Tap tiles to choose';
+      : cfg.mStrat === 's30' || cfg.mPick === 'heatmap' ? (heatRank() > 1 ? `Heatmap rank ${heatRank()}: ${k} tiles` : `Picks ${k} longest without bomb`) : 'Tap tiles to choose';
     $('msel').textContent = rec ? `${k} tiles` : cfg.mStrat === 'live' ? `${k}/${liveMax()} tiles chosen` : k ? `${k} tiles chosen` : 'No tiles chosen';
     $('mpayout').textContent = k && k <= TILES - m ? `${xMult(minesMult(m, k))} · ${num(minesChance(m, k) * 100, 1)}% chance` : '–';
   }
@@ -2942,8 +2992,9 @@
     if (recView()) return; // recovery ladder picks its own tiles
     if (el && cfg.mStrat === 'live') { // Live-Cooking: add tiles with score 6+, up to the max; anything else is ignored
       const i = +el.dataset.t;
-      if (heat.since[i] < LIVE_MIN_SCORE || cfg.mLive.includes(i) || cfg.mLive.length >= liveMax()) return;
-      cfg.mLive = [...cfg.mLive, i].sort((a, b) => a - b);
+      if (cfg.mLive.includes(i)) cfg.mLive = cfg.mLive.filter((t) => t !== i); // tap a chosen tile again: unpick it
+      else if (heat.since[i] < LIVE_MIN_SCORE || cfg.mLive.length >= liveMax()) return;
+      else cfg.mLive = [...cfg.mLive, i].sort((a, b) => a - b);
       saveCfg();
       renderGrid();
       return;
